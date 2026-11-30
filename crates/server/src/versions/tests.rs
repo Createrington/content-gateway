@@ -245,6 +245,18 @@ fn maps_neoforge_builds_to_their_minecraft_version() {
         neoforge_minecraft("26.1.1.3-alpha").as_deref(),
         Some("26.1.1")
     );
+    assert_eq!(
+        neoforge_minecraft("26.1.0.0-alpha.10+snapshot-6").as_deref(),
+        Some("26.1-snapshot-6")
+    );
+    assert_eq!(
+        neoforge_minecraft("26.1.1.0-alpha.1+pre-3").as_deref(),
+        Some("26.1.1-pre-3")
+    );
+    assert_eq!(
+        neoforge_minecraft("0.25w14craftmine.3-beta").as_deref(),
+        Some("25w14craftmine")
+    );
     assert_eq!(neoforge_minecraft("26.1"), None);
     assert_eq!(neoforge_minecraft("nope"), None);
 }
@@ -648,4 +660,113 @@ async fn an_empty_minecraft_version_lists_every_build() {
     assert_eq!(empty.status, StatusCode::OK);
     assert_eq!(empty.json()["minecraft"], Value::Null);
     assert_eq!(empty.json(), every.json());
+}
+
+#[tokio::test]
+async fn neoforge_builds_are_listed_by_version_and_one_that_maps_to_none_is_in_no_narrowed_list() {
+    let mock = Mock::start(Duration::ZERO, |call, seen| match seen.uri.as_str() {
+        NEOFORGE_PATH => reply(
+            200,
+            r#"{"versions":["0.25w14craftmine.3-beta","20.4.80","odd-1","21.1.72","26.1.0.0-alpha.10+snapshot-6","26.1.0.0-alpha.9+snapshot-6","26.1.0.1","26.1.0.0","26.1.0.1-beta","21.1.73"]}"#,
+        ),
+        _ => sources(call, seen),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let builds = "/v1/minecraft/loaders/neoforge/versions";
+
+    let all = get(&gateway.router, builds).await.json();
+    assert_eq!(
+        ids(&all),
+        [
+            "26.1.0.1",
+            "26.1.0.1-beta",
+            "26.1.0.0",
+            "26.1.0.0-alpha.10+snapshot-6",
+            "26.1.0.0-alpha.9+snapshot-6",
+            "21.1.73",
+            "21.1.72",
+            "20.4.80",
+            "0.25w14craftmine.3-beta",
+            "odd-1"
+        ]
+    );
+    let narrowed = get(&gateway.router, &format!("{builds}?minecraft=1.21.1")).await;
+    assert_eq!(ids(&narrowed.json()), ["21.1.73", "21.1.72"]);
+    let release = get(&gateway.router, &format!("{builds}?minecraft=26.1")).await;
+    assert_eq!(
+        ids(&release.json()),
+        ["26.1.0.1", "26.1.0.1-beta", "26.1.0.0"]
+    );
+    let versions = get(
+        &gateway.router,
+        "/v1/minecraft/versions?loader=neoforge&type=all",
+    )
+    .await;
+    assert_eq!(ids(&versions.json()), ["1.21.1"]);
+}
+
+fn waiting(wait: Duration) -> GatewayWith {
+    GatewayWith {
+        timeouts: Timeouts {
+            meta_wait: wait,
+            ..Timeouts::default()
+        },
+        ..GatewayWith::default()
+    }
+}
+
+#[tokio::test]
+async fn a_version_route_ends_at_its_deadline_and_the_fetch_is_kept_for_the_next_request() {
+    let (mock, gate) = Mock::held_when(|seen| seen.uri.starts_with("/v1/packages"), sources).await;
+    let gateway = gateway_with(&mock, waiting(Duration::from_millis(200)));
+    let uri = "/v1/minecraft/versions/1.21.1";
+    let late = get(&gateway.router, uri).await;
+    assert_eq!(late.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(late.json()["code"], "UPSTREAM_TIMEOUT");
+
+    gate.open();
+    until("the fetch to finish", || {
+        gateway.state.cache.loads_running() == 0
+    })
+    .await;
+    assert_eq!(get(&gateway.router, uri).await.status, StatusCode::OK);
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn an_old_list_answers_at_the_deadline() {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hold = held.clone();
+    let (mock, _never) = Mock::held_when(
+        move |_| hold.load(std::sync::atomic::Ordering::SeqCst),
+        sources,
+    )
+    .await;
+    let gateway = gateway_with(&mock, waiting(Duration::from_millis(200)));
+    let uri = "/v1/minecraft/loaders/neoforge/versions";
+    let fresh = get(&gateway.router, uri).await;
+    held.store(true, std::sync::atomic::Ordering::SeqCst);
+    gateway.clock.advance(LIST_FRESH_MS + 1);
+    let old = get(&gateway.router, uri).await;
+    assert_eq!(old.status, StatusCode::OK);
+    assert_eq!(old.json(), fresh.json());
+}
+
+#[tokio::test]
+async fn lists_that_do_not_need_each_other_are_fetched_at_once() {
+    for (uri, listed) in [
+        ("/v1/minecraft/versions?loader=neoforge", 2),
+        ("/v1/minecraft/loaders/fabric/versions?minecraft=1.21.1", 3),
+    ] {
+        let (mock, gate) = Mock::held(sources).await;
+        let gateway = gateway(&mock);
+        let request = {
+            let router = gateway.router.clone();
+            tokio::spawn(async move { get(&router, uri).await })
+        };
+        until("both lists being asked for", || mock.calls() == 2).await;
+        gate.open();
+        assert_eq!(ids(&request.await.unwrap().json()).len(), listed);
+    }
 }

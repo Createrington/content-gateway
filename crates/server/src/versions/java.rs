@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 
-use super::{LIST_FRESH_MS, ListFailure, Origin, document, version_order};
+use super::{LIST_FRESH_MS, ListFailure, Lists, Origin, version_order};
 use crate::{app::AppState, error::ApiError};
 
 pub(super) const JAVA_RUNTIMES_PATH: &str =
@@ -103,11 +103,13 @@ pub(super) fn pick(index: &RuntimeIndex, platform: &str, wanted: &Wanted) -> Opt
             Wanted::Major(wanted) => major == wanted && !component.ends_with(SNAPSHOT_SUFFIX),
             Wanted::Component(wanted) => component == wanted,
         })
-        .max_by(|a, b| {
-            version_order(&a.2.version.name)
-                .cmp(&version_order(&b.2.version.name))
-                .then_with(|| a.2.version.released.cmp(&b.2.version.released))
-                .then_with(|| a.0.cmp(&b.0))
+        .max_by_key(|(component, _, listing)| {
+            let version = &listing.version;
+            (
+                version_order(&version.name),
+                version.released.clone(),
+                component.clone(),
+            )
         })
         .map(|(component, major, listing)| JavaRuntime {
             platform: platform.to_owned(),
@@ -165,15 +167,11 @@ pub async fn java_runtime(
             ));
         }
     };
-    let url = format!("{}{JAVA_RUNTIMES_PATH}", state.meta.mojang);
-    let index: RuntimeIndex = document(
-        &state,
-        "minecraft:java",
-        &url,
-        Origin::Mojang,
-        LIST_FRESH_MS,
-    )
-    .await?;
+    let lists = Lists::new(state);
+    let url = format!("{}{JAVA_RUNTIMES_PATH}", lists.meta().mojang);
+    let index: RuntimeIndex = lists
+        .document("minecraft:java", &url, Origin::Mojang, LIST_FRESH_MS)
+        .await?;
     let Some(runtime) = pick(&index, &platform, &wanted) else {
         let what = match wanted {
             Wanted::Major(major) => format!("Java {major}"),
@@ -184,7 +182,7 @@ pub async fn java_runtime(
     if !runtime
         .manifest
         .url
-        .starts_with(&format!("{}/", state.meta.mojang))
+        .starts_with(&format!("{}/", lists.meta().mojang))
     {
         tracing::warn!(
             runtime = %runtime.component,

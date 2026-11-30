@@ -9,13 +9,14 @@ use axum::{
     http::{Method, StatusCode},
 };
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 
 use crate::{
     app::AppState,
     cache::{Answer, Entry, LoadFailure, Outcome},
     clock::HOUR_MS,
     error::ApiError,
-    load,
+    load::{self, How},
     upstream::{self, UpstreamFailure},
 };
 
@@ -24,6 +25,8 @@ pub const NEOFORGE_MAVEN: &str = "https://maven.neoforged.net";
 pub const FORGE_FILES: &str = "https://files.minecraftforge.net";
 pub const FABRIC_META: &str = "https://meta.fabricmc.net";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a version route waits for its sources in all, below the 15 s both clients wait for an answer.
+pub const WAIT: Duration = Duration::from_secs(12);
 const LIST_FRESH_MS: u64 = HOUR_MS;
 
 /// The clients that read the public version lists, which need no key and no budget.
@@ -33,6 +36,7 @@ pub struct Meta {
     neoforge: String,
     forge: String,
     fabric: String,
+    wait: Duration,
 }
 
 impl Meta {
@@ -43,6 +47,7 @@ impl Meta {
         fabric: impl Into<String>,
         user_agent: &str,
         timeout: Duration,
+        wait: Duration,
     ) -> reqwest::Result<Self> {
         let (mojang, neoforge, forge, fabric) =
             (mojang.into(), neoforge.into(), forge.into(), fabric.into());
@@ -53,6 +58,7 @@ impl Meta {
             neoforge,
             forge,
             fabric,
+            wait,
         })
     }
 
@@ -144,51 +150,74 @@ fn read<T: DeserializeOwned>(entry: &Arc<Entry>) -> Option<T> {
     serde_json::from_slice(&entry.answer.body).ok()
 }
 
-/// The list at `url` read as `T`, from the cache while fresh. A body is kept only once it reads as `T`, and the old
-/// copy answers while the source fails. A kept copy that does not read, such as one an older gateway kept in Redis,
-/// counts as no copy. A fetched body is read twice, once to decide it is kept and once for each waiting request.
-async fn document<T: DeserializeOwned + 'static>(
-    state: &Arc<AppState>,
-    key: &str,
-    url: &str,
-    origin: Origin,
-    fresh_ms: u64,
-) -> Result<T, ListFailure> {
-    let fetch = {
-        let (state, key, url) = (state.clone(), key.to_owned(), url.to_owned());
-        async move {
-            let body = match state.meta.get(&url, origin).await {
-                Ok(body) => body,
-                Err(failure) => return Outcome::called(Err(LoadFailure::Upstream(failure))),
-            };
-            if parsed::<T>(&body, origin, &url).is_err() {
-                return Outcome::called(Err(LoadFailure::Upstream(UpstreamFailure::Unreadable)));
+struct Lists {
+    state: Arc<AppState>,
+    deadline: Instant,
+}
+
+impl Lists {
+    fn new(state: Arc<AppState>) -> Self {
+        let deadline = Instant::now() + state.meta.wait;
+        Self { state, deadline }
+    }
+
+    fn meta(&self) -> &Meta {
+        &self.state.meta
+    }
+
+    async fn document<T: DeserializeOwned + 'static>(
+        &self,
+        key: &str,
+        url: &str,
+        origin: Origin,
+        fresh_ms: u64,
+    ) -> Result<T, ListFailure> {
+        let fetch = {
+            let (state, key, url) = (self.state.clone(), key.to_owned(), url.to_owned());
+            move || async move {
+                let body = match state.meta.get(&url, origin).await {
+                    Ok(body) => body,
+                    Err(failure) => return Outcome::called(Err(LoadFailure::Upstream(failure))),
+                };
+                if parsed::<T>(&body, origin, &url).is_err() {
+                    let unreadable = LoadFailure::Upstream(UpstreamFailure::Unreadable);
+                    return Outcome::called(Err(unreadable));
+                }
+                let answer = Answer {
+                    status: StatusCode::OK,
+                    content_type: None,
+                    body,
+                };
+                let entry = Arc::new(Entry::new(answer, state.clock.now_ms(), fresh_ms));
+                state.cache.insert(&key, entry.clone());
+                Outcome::called(Ok(entry))
             }
-            let answer = Answer {
-                status: StatusCode::OK,
-                content_type: None,
-                body,
-            };
-            let entry = Arc::new(Entry::new(answer, state.clock.now_ms(), fresh_ms));
-            state.cache.insert(&key, entry.clone());
-            Outcome::called(Ok(entry))
-        }
-    };
-    match load::one(state, key.to_owned(), false, read::<T>, fetch).await {
-        Ok(given) => Ok(given.value),
-        Err(LoadFailure::Upstream(failure)) => Err(ListFailure::Upstream { origin, failure }),
-        Err(LoadFailure::Lost) => Err(ListFailure::Lost),
-        Err(LoadFailure::Answered(_) | LoadFailure::Refused(_)) => {
-            Err(ListFailure::unreadable(origin))
+        };
+        let how = How {
+            forced: false,
+            deadline: Some(self.deadline),
+        };
+        match load::one(&self.state, key.to_owned(), how, read::<T>, fetch).await {
+            Ok(given) => Ok(given.value),
+            Err(LoadFailure::Upstream(failure)) => Err(ListFailure::Upstream { origin, failure }),
+            Err(LoadFailure::Lost) => Err(ListFailure::Lost),
+            Err(LoadFailure::Answered(_) | LoadFailure::Refused(_)) => {
+                Err(ListFailure::unreadable(origin))
+            }
         }
     }
 }
 
-fn version_order(version: &str) -> Vec<u64> {
-    version
-        .split(['.', '-'])
-        .map(|part| part.parse().unwrap_or(0))
-        .collect()
+fn version_order(version: &str) -> (Vec<u64>, bool, Vec<u64>) {
+    let numbers = |text: &str| {
+        text.split(['.', '-', '+'])
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    match version.split_once(['-', '+']) {
+        Some((release, suffix)) => (numbers(release), false, numbers(suffix)),
+        None => (numbers(version), true, Vec::new()),
+    }
 }
 
 #[cfg(test)]

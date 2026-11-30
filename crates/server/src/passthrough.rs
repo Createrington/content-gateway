@@ -13,10 +13,10 @@ use crate::{
     app::AppState,
     auth::Pool,
     batch::{self, Batch},
-    cache::{Answer, CacheStatus, Entry, LoadFailure, Outcome},
+    cache::{Answer, AnswerCache, CacheStatus, Entry, LoadFailure, Outcome, load_key},
     curseforge::{self, Share},
     error::ApiError,
-    load::{self, PerId},
+    load::{self, How, PerId},
     modrinth,
     upstream::Source,
 };
@@ -59,13 +59,64 @@ pub fn is_id(segment: &str) -> bool {
 }
 
 fn cache_key(path: &str, query: Option<&str>) -> String {
-    let mut pairs: Vec<&str> = query
+    let mut pairs: Vec<(String, String)> = query
         .unwrap_or_default()
         .split('&')
         .filter(|pair| !pair.is_empty())
+        .map(canonical_pair)
         .collect();
-    pairs.sort_unstable();
+    pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let pairs: Vec<String> = pairs.into_iter().map(|(_, pair)| pair).collect();
     format!("{path}?{}", pairs.join("&"))
+}
+
+fn canonical_pair(pair: &str) -> (String, String) {
+    let (name, value) = match pair.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (pair, None),
+    };
+    let Some(name) = canonical(name) else {
+        return (name.to_owned(), pair.to_owned());
+    };
+    let canonical = match value {
+        Some(value) => canonical(value).map(|value| format!("{name}={value}")),
+        None => Some(name.clone()),
+    };
+    (name, canonical.unwrap_or_else(|| pair.to_owned()))
+}
+
+fn canonical(text: &str) -> Option<String> {
+    Some(encoded(&decoded(text)?))
+}
+
+fn decoded(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        out.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let high = char::from(rest.next()?).to_digit(16)?;
+                let low = char::from(rest.next()?).to_digit(16)?;
+                u8::try_from(high * 16 + low).ok()?
+            }
+            byte => byte,
+        });
+    }
+    Some(out)
+}
+
+/// The text of a path segment or a query value, with everything but letters, digits and `-_.~` percent-encoded.
+pub fn encoded(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 pub fn wants_fresh(headers: &HeaderMap) -> bool {
@@ -155,8 +206,12 @@ pub async fn passthrough(state: Arc<AppState>, source: Source, request: Request)
         query,
         freshness,
         share,
+        how: How {
+            forced,
+            deadline: None,
+        },
     };
-    get.answer(forced).await
+    get.answer().await
 }
 
 async fn uncached(
@@ -189,6 +244,7 @@ async fn uncached(
     }
 }
 
+#[derive(Clone)]
 struct Get {
     state: Arc<AppState>,
     source: Source,
@@ -198,29 +254,54 @@ struct Get {
     query: Option<String>,
     freshness: Freshness,
     share: Option<Share>,
+    how: How,
 }
 
-fn whole(entry: &Arc<Entry>) -> Option<Arc<Entry>> {
-    Some(entry.clone())
+fn file_of(project: u64, entry: &Arc<Entry>) -> bool {
+    entry.answer.status == StatusCode::OK && entry.owner == Some(project)
 }
 
 impl Get {
-    async fn answer(self, forced: bool) -> Response {
+    async fn answer(mut self) -> Response {
         let (state, source, pool) = (self.state.clone(), self.source, self.pool.clone());
         let budget = state.budget_of(source);
-        if !forced && let Some(Share::File { project, file }) = self.share {
+        let mut project = None;
+        if let Some(Share::File {
+            project: owner,
+            file,
+        }) = self.share
+        {
+            let shared = Batch::Files.key(&file);
             let now = state.clock.now_ms();
-            let shared = state.cache.lookup(&Batch::Files.key(&file), now).await;
-            if let Some(entry) = shared.filter(|entry| {
-                entry.is_fresh(now)
-                    && entry.answer.status == StatusCode::OK
-                    && entry.owner == Some(project)
-            }) {
-                budget.record_hit(&pool);
-                return respond(&entry.answer, CacheStatus::Hit);
+            let kept = state.cache.lookup(&shared, now).await;
+            let kept = kept.filter(|entry| file_of(owner, entry));
+            let given = match kept {
+                Some(entry) if !self.how.forced && entry.is_fresh(now) => Some(Ok(entry)),
+                Some(_) => {
+                    self.key = shared;
+                    project = Some(owner);
+                    None
+                }
+                None => self.batch_loading(&shared).await,
+            };
+            match given {
+                Some(Ok(entry)) if file_of(owner, &entry) => {
+                    budget.record_hit(&pool);
+                    return respond(&entry.answer, CacheStatus::Hit);
+                }
+                Some(Err(failure)) if !load::is_another_request_s_refusal(&failure) => {
+                    return failed(failure, &pool, source);
+                }
+                _ => {}
             }
         }
-        match load::one(&state, self.key.clone(), forced, whole, self.fetch()).await {
+        let read = move |entry: &Arc<Entry>| {
+            let readable = entry.answer.status == StatusCode::NOT_FOUND
+                || project.is_none_or(|project| file_of(project, entry));
+            readable.then(|| entry.clone())
+        };
+        let (key, how) = (self.key.clone(), self.how);
+        match load::one(&state, key, how, read, || self.fetch()).await {
             Ok(given) => {
                 let given = given.counted(budget, &pool);
                 respond(&given.value.answer, given.cache)
@@ -229,8 +310,30 @@ impl Get {
         }
     }
 
+    async fn batch_loading(&self, shared: &str) -> Option<Result<Arc<Entry>, LoadFailure>> {
+        let load_key = load_key(shared.to_owned(), self.how.forced);
+        let waiting = self.state.cache.running(&load_key)?;
+        Some(
+            AnswerCache::wait(waiting)
+                .await
+                .map_or(Err(LoadFailure::Lost), |outcome| outcome.loaded),
+        )
+    }
+
     async fn fetch(self) -> Outcome {
         let state = &self.state;
+        let shared = match self.share {
+            Some(Share::File { project, file }) => Some((project, Batch::Files.key(&file))),
+            _ => None,
+        };
+        if !self.how.forced
+            && let Some((project, key)) = &shared
+            && let Some(entry) = state.cache.get(key)
+            && entry.is_fresh(state.clock.now_ms())
+            && file_of(*project, &entry)
+        {
+            return Outcome::not_called(Ok(entry));
+        }
         if let Err(refusal) = state.budget_of(self.source).admit(&self.pool, 1).await {
             return Outcome::not_called(Err(LoadFailure::Refused(refusal)));
         }
@@ -266,13 +369,11 @@ impl Get {
             entry.owner = owner;
         }
         let entry = Arc::new(entry);
-        state.cache.insert(&self.key, entry.clone());
-        if let Some(Share::File { project, file }) = self.share
-            && entry.row.is_some()
-            && entry.owner == Some(project)
-        {
-            state.cache.insert(&Batch::Files.key(&file), entry.clone());
-        }
+        let key = match &shared {
+            Some((project, key)) if entry.row.is_some() && entry.owner == Some(*project) => key,
+            _ => &self.key,
+        };
+        state.cache.insert(key, entry.clone());
         Outcome::called(Ok(entry))
     }
 }

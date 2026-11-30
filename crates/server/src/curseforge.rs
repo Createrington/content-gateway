@@ -53,15 +53,22 @@ pub enum Share {
     File { project: u64, file: u64 },
 }
 
+fn shared_id(segment: &str) -> Option<u64> {
+    segment
+        .parse()
+        .ok()
+        .filter(|id: &u64| id.to_string() == segment)
+}
+
 pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
     if query.is_some_and(|query| !query.is_empty()) {
         return None;
     }
     match segments {
-        ["mods", project] => project.parse().ok().map(Share::Mod),
+        ["mods", project] => shared_id(project).map(Share::Mod),
         ["mods", project, "files", file] => Some(Share::File {
-            project: project.parse().ok()?,
-            file: file.parse().ok()?,
+            project: shared_id(project)?,
+            file: shared_id(file)?,
         }),
         _ => None,
     }
@@ -253,5 +260,19 @@ mod tests {
         assert_eq!(share_of(&["mods", "1"], Some("")), Some(Share::Mod(1)));
         assert_eq!(share_of(&["mods", "1"], Some("gameId=432")), None);
         assert_eq!(share_of(&["mods", "1", "files", "10"], Some("x=1")), None);
+    }
+
+    #[test]
+    fn an_id_written_another_way_is_not_shared_with_the_batches() {
+        assert_eq!(share_of(&["mods", "0001"], None), None);
+        assert_eq!(share_of(&["mods", "1", "files", "010"], None), None);
+        assert_eq!(share_of(&["mods", "01", "files", "10"], None), None);
+        assert_eq!(
+            share_of(&["mods", "1", "files", "10"], None),
+            Some(Share::File {
+                project: 1,
+                file: 10
+            })
+        );
     }
 }

@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -8,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 
@@ -15,6 +20,7 @@ use crate::{
     app::AppState,
     auth::Pool,
     batch::Batch,
+    budget::Refusal,
     cache::{Answer, AnswerCache, Entry, LoadFailure, Outcome, load_key},
     clock::{HOUR_MS, MINUTE_MS},
     error::ApiError,
@@ -52,6 +58,7 @@ impl Cdn {
             client: reqwest::Client::builder()
                 .timeout(timeout)
                 .user_agent(user_agent)
+                .no_gzip()
                 .build()?,
             base: base.into(),
             wait,
@@ -64,7 +71,7 @@ impl Cdn {
             self.base,
             file_id / 1000,
             file_id % 1000,
-            encoded(file_name)
+            passthrough::encoded(file_name.as_bytes())
         )
     }
 
@@ -76,18 +83,6 @@ impl Cdn {
             .and_then(|value| value.to_str().ok()?.parse().ok());
         Ok((response.status(), length))
     }
-}
-
-fn encoded(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// The body of `POST /v1/resolve`.
@@ -150,8 +145,18 @@ struct FileRow {
     file_name: Option<String>,
     file_length: Option<u64>,
     download_url: Option<String>,
-    #[serde(default)]
-    hashes: Vec<FileHash>,
+    hashes: Option<Vec<Value>>,
+}
+
+impl FileRow {
+    fn sha1(&self) -> Option<String> {
+        self.hashes
+            .iter()
+            .flatten()
+            .filter_map(|hash| FileHash::deserialize(hash).ok())
+            .find(|hash| hash.algo == SHA1_ALGO)
+            .and_then(|hash| passthrough::sha1_of(&hash.value))
+    }
 }
 
 #[derive(Deserialize)]
@@ -177,6 +182,20 @@ struct VersionHashes {
     sha1: Option<String>,
 }
 
+enum Listed {
+    File(ListedFile),
+    Unreadable,
+}
+
+impl Listed {
+    fn file(&self) -> Option<&ListedFile> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Unreadable => None,
+        }
+    }
+}
+
 struct ListedFile {
     file_name: Option<String>,
     size: Option<u64>,
@@ -190,22 +209,21 @@ struct Candidate {
     size: u64,
 }
 
-/// Modrinth's links by SHA-1, or that Modrinth could not be asked.
-enum ModrinthLinks {
-    Asked(HashMap<String, String>),
-    Unasked,
+#[derive(Default)]
+struct ModrinthLinks {
+    links: HashMap<String, String>,
+    unasked: HashSet<String>,
 }
 
 impl ModrinthLinks {
     fn of(&self, file: &ListedFile) -> Option<&String> {
-        match self {
-            Self::Asked(links) => links.get(file.sha1.as_ref()?),
-            Self::Unasked => None,
-        }
+        self.links.get(file.sha1.as_ref()?)
     }
 
     fn could_have(&self, file: &ListedFile) -> bool {
-        matches!(self, Self::Unasked) && file.sha1.is_some()
+        file.sha1
+            .as_ref()
+            .is_some_and(|sha1| self.unasked.contains(sha1))
     }
 }
 
@@ -250,7 +268,8 @@ impl CdnVerdict {
 /// The files are read from the cache like `POST /v1/curseforge/mods/files`, and the CurseForge calls for the ones
 /// not kept count against the budget. Modrinth answers and CDN verdicts are kept for an hour, misses for 10
 /// minutes. No bytes pass through the gateway: the consumer downloads from the address given. A null `source` with
-/// `retry` false means no source has the file; `retry` true means a source could not be asked this time. At worst
+/// `retry` false means no source has the file; `retry` true means a source could not be asked this time, or what it
+/// answered about the file could not be read. At worst
 /// a call takes 40 s: 10 s for CurseForge, 10 s for Modrinth and 20 s for the CDN checks.
 #[utoipa::path(
     post,
@@ -266,7 +285,7 @@ impl CdnVerdict {
         (status = 200, description = "An address per file, in the order asked", body = Resolved),
         (status = 400, description = "`INVALID_BODY`, `POOL_REQUIRED` or `UNKNOWN_POOL`", body = ApiError),
         (status = 401, description = "No valid consumer token", body = ApiError),
-        (status = 413, description = "The files need more CurseForge calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them", body = ApiError),
+        (status = 413, description = "The files need more CurseForge or Modrinth calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them", body = ApiError),
         (status = 500, description = "The gateway failed to finish the request: `INTERNAL`", body = ApiError),
         (status = 502, description = "CurseForge could not be reached or answered something the gateway cannot keep: `UPSTREAM_UNREACHABLE`, `UPSTREAM_TOO_LARGE` or `UPSTREAM_UNREADABLE`", body = ApiError),
         (status = 503, description = "The CurseForge call was refused: `BUDGET_SPENT` this minute or `UPSTREAM_HOLD` after a 429", body = ApiError, headers(("Retry-After" = u64, description = "Seconds until the next call can go out"))),
@@ -292,10 +311,13 @@ pub async fn resolve(
     };
     let unlinked: Vec<(u64, &ListedFile)> = ids
         .iter()
-        .filter_map(|id| Some((*id, known.get(id)?)))
+        .filter_map(|id| Some((*id, known.get(id)?.file()?)))
         .filter(|(_, file)| file.download_url.is_none())
         .collect();
-    let modrinth = modrinth_links(&state, &pool, &unlinked, forced).await;
+    let modrinth = match modrinth_links(&state, &pool, &unlinked, forced).await {
+        Ok(modrinth) => modrinth,
+        Err(failure) => return passthrough::failed(failure, &pool, Source::Modrinth),
+    };
     let on_cdn = if asked.cdn {
         let candidates: Vec<Candidate> = unlinked
             .iter()
@@ -314,11 +336,15 @@ struct Asked {
 }
 
 fn requested_ids(body: Result<Json<ResolveRequest>, JsonRejection>) -> Result<Asked, ApiError> {
-    let Ok(Json(request)) = body else {
-        return Err(ApiError::invalid_body(
-            "a JSON object with `fileIds`, a list of CurseForge file ids",
-        ));
-    };
+    let Json(request) = body.map_err(|rejection| {
+        ApiError::invalid_body(match rejection {
+            JsonRejection::MissingJsonContentType(_) => {
+                "sent with `Content-Type: application/json`"
+            }
+            rejection if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => "at most 2 MB",
+            _ => "a JSON object with `fileIds`, a list of CurseForge file ids",
+        })
+    })?;
     if request.file_ids.is_empty() {
         return Err(ApiError::invalid_body(
             "`fileIds` must list at least one file id",
@@ -338,31 +364,26 @@ async fn known_files(
     pool: &Pool,
     ids: &[u64],
     forced: bool,
-) -> Result<HashMap<u64, ListedFile>, LoadFailure> {
+) -> Result<HashMap<u64, Listed>, LoadFailure> {
     let rows = load::rows(state, pool, Batch::Files, ids.to_vec(), forced)
         .await?
         .value;
     Ok(rows
         .iter()
-        .filter_map(|(id, row)| {
-            let row: FileRow = serde_json::from_slice(row)
-                .inspect_err(|error| {
-                    tracing::warn!(file_id = id, %error, "CurseForge's row of a file does not read as a file");
-                })
-                .ok()?;
-            Some((
-                *id,
-                ListedFile {
+        .map(|(id, row)| {
+            let listed = match serde_json::from_slice::<FileRow>(row) {
+                Ok(row) => Listed::File(ListedFile {
+                    sha1: row.sha1(),
                     file_name: row.file_name,
                     size: row.file_length,
-                    sha1: row
-                        .hashes
-                        .iter()
-                        .find(|hash| hash.algo == SHA1_ALGO)
-                        .and_then(|hash| passthrough::sha1_of(&hash.value)),
-                    download_url: row.download_url,
-                },
-            ))
+                    download_url: row.download_url.filter(|url| !url.is_empty()),
+                }),
+                Err(error) => {
+                    tracing::warn!(file_id = id, %error, "CurseForge's row of a file does not read as a file");
+                    Listed::Unreadable
+                }
+            };
+            (*id, listed)
         })
         .collect())
 }
@@ -372,34 +393,41 @@ async fn modrinth_links(
     pool: &Pool,
     unlinked: &[(u64, &ListedFile)],
     forced: bool,
-) -> ModrinthLinks {
+) -> Result<ModrinthLinks, LoadFailure> {
+    let mut seen = HashSet::new();
     let hashes: Vec<String> = unlinked
         .iter()
         .filter_map(|(_, file)| file.sha1.clone())
+        .filter(|hash| seen.insert(hash.clone()))
         .collect();
+    let mut modrinth = ModrinthLinks::default();
     if hashes.is_empty() {
-        return ModrinthLinks::Asked(HashMap::new());
+        return Ok(modrinth);
     }
-    match load::rows(state, pool, VersionFiles, hashes, forced).await {
-        Ok(given) => ModrinthLinks::Asked(
-            given
-                .value
-                .into_iter()
-                .filter_map(|(hash, version)| {
-                    let url = modrinth_url(&hash, &version)?;
-                    Some((hash, url))
-                })
-                .collect(),
-        ),
-        Err(failure) => {
-            tracing::warn!(
-                files = unlinked.len(),
-                %failure,
-                "Modrinth could not be asked for the files"
-            );
-            ModrinthLinks::Unasked
+    let mut failed = None;
+    let given = load::each_row(state, pool, VersionFiles, hashes, forced).await;
+    for (hash, version) in given.value {
+        match version {
+            Ok(version) => {
+                if let Some(url) = version.and_then(|version| modrinth_url(&hash, &version)) {
+                    modrinth.links.insert(hash, url);
+                }
+            }
+            Err(failure @ LoadFailure::Refused(Refusal::TooLarge { .. })) => return Err(failure),
+            Err(failure) => {
+                modrinth.unasked.insert(hash);
+                failed.get_or_insert(failure);
+            }
         }
     }
+    if let Some(failure) = failed {
+        tracing::warn!(
+            files = modrinth.unasked.len(),
+            %failure,
+            "Modrinth could not be asked for some of the files"
+        );
+    }
+    Ok(modrinth)
 }
 
 fn is_cdn_candidate(file: &ListedFile, modrinth: &ModrinthLinks) -> bool {
@@ -422,14 +450,15 @@ fn cdn_candidate(file_id: u64, file: &ListedFile, modrinth: &ModrinthLinks) -> O
 
 fn assemble(
     ids: &[u64],
-    known: &HashMap<u64, ListedFile>,
+    known: &HashMap<u64, Listed>,
     modrinth: &ModrinthLinks,
     on_cdn: Option<&HashMap<u64, CdnVerdict>>,
 ) -> Resolved {
     let files = ids
         .iter()
         .map(|id| {
-            let Some(file) = known.get(id) else {
+            let listed = known.get(id);
+            let Some(file) = listed.and_then(Listed::file) else {
                 return ResolvedFile {
                     file_id: *id,
                     source: None,
@@ -437,7 +466,7 @@ fn assemble(
                     sha1: None,
                     file_name: None,
                     size: None,
-                    retry: false,
+                    retry: listed.is_some(),
                 };
             };
             let (found, retry) = if let Some(url) = &file.download_url {
@@ -577,10 +606,14 @@ async fn head(state: &AppState, file: &Candidate) -> CdnVerdict {
     let url = state.cdn.url(file_id, &file.file_name);
     match state.cdn.head(&url).await {
         Ok((StatusCode::OK, Some(length))) if length == file.size => CdnVerdict::Found(url),
-        Ok((StatusCode::OK, length)) => {
+        Ok((StatusCode::OK, None)) => {
+            tracing::warn!(file_id, "CurseForge's CDN answered a file without its size");
+            CdnVerdict::Unknown
+        }
+        Ok((StatusCode::OK, Some(length))) => {
             tracing::warn!(
                 file_id,
-                cdn_bytes = ?length,
+                cdn_bytes = length,
                 api_bytes = file.size,
                 "CurseForge's CDN and API list different sizes for a file"
             );

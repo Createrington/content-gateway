@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::{
-    LIST_FRESH_MS, ListFailure, Origin, document,
+    LIST_FRESH_MS, ListFailure, Lists, Origin,
     loaders::{Loader, supported},
 };
 use crate::{app::AppState, clock::DAY_MS, error::ApiError};
@@ -124,16 +124,11 @@ struct JavaVersion {
     component: Option<String>,
 }
 
-async fn manifest(state: &Arc<AppState>) -> Result<Manifest, ListFailure> {
-    let url = format!("{}{MANIFEST_PATH}", state.meta.mojang);
-    document(
-        state,
-        "minecraft:manifest",
-        &url,
-        Origin::Mojang,
-        LIST_FRESH_MS,
-    )
-    .await
+async fn manifest(lists: &Lists) -> Result<Manifest, ListFailure> {
+    let url = format!("{}{MANIFEST_PATH}", lists.meta().mojang);
+    lists
+        .document("minecraft:manifest", &url, Origin::Mojang, LIST_FRESH_MS)
+        .await
 }
 
 /// The Minecraft versions Mojang lists, releases unless asked otherwise, newest first.
@@ -164,11 +159,14 @@ pub async fn minecraft_versions(
             "`type` is release, snapshot or all; `loader` is neoforge, forge or fabric",
         ));
     };
-    let manifest = manifest(&state).await?;
-    let with_builds = match query.loader {
-        Some(loader) => Some(supported(&state, loader).await?),
-        None => None,
+    let lists = Lists::new(state);
+    let with_builds = async {
+        match query.loader {
+            Some(loader) => supported(&lists, loader).await.map(Some),
+            None => Ok(None),
+        }
     };
+    let (manifest, with_builds) = tokio::try_join!(manifest(&lists), with_builds)?;
     let kind = query.kind.unwrap_or_default();
     let versions = manifest
         .versions
@@ -218,7 +216,8 @@ pub async fn minecraft_version(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<MinecraftVersionDetails>, ApiError> {
-    let manifest = manifest(&state).await?;
+    let lists = Lists::new(state);
+    let manifest = manifest(&lists).await?;
     let Some(version) = manifest
         .versions
         .into_iter()
@@ -226,7 +225,10 @@ pub async fn minecraft_version(
     else {
         return Err(ApiError::unknown_version(&id));
     };
-    if !version.url.starts_with(&format!("{}/", state.meta.mojang)) {
+    if !version
+        .url
+        .starts_with(&format!("{}/", lists.meta().mojang))
+    {
         tracing::warn!(
             version = %id,
             url = %version.url,
@@ -235,8 +237,9 @@ pub async fn minecraft_version(
         return Err(ListFailure::unreadable(Origin::Mojang).into());
     }
     let key = format!("minecraft:version:{id}");
-    let details: VersionDocument =
-        document(&state, &key, &version.url, Origin::Mojang, DETAILS_FRESH_MS).await?;
+    let details: VersionDocument = lists
+        .document(&key, &version.url, Origin::Mojang, DETAILS_FRESH_MS)
+        .await?;
     Ok(Json(MinecraftVersionDetails {
         id: version.id,
         kind: version.kind,

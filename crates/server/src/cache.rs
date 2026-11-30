@@ -448,6 +448,31 @@ impl AnswerCache {
         (waiting, Some(finisher))
     }
 
+    /// The running load of `key`, if any.
+    pub fn running(&self, key: &str) -> Option<Waiting> {
+        let waiting = self
+            .loading()
+            .get(key)
+            .filter(|waiting| waiting.has_changed().is_ok())
+            .cloned();
+        #[cfg(test)]
+        if waiting.is_some() {
+            self.joined.fetch_add(1, Ordering::SeqCst);
+        }
+        waiting
+    }
+
+    /// How many of `keys` no load is running for.
+    pub fn not_loading(&self, keys: impl Iterator<Item = String>) -> usize {
+        let loading = self.loading();
+        keys.filter(|key| {
+            loading
+                .get(key)
+                .is_none_or(|waiting| waiting.has_changed().is_err())
+        })
+        .count()
+    }
+
     /// Ends the load of `key` with `outcome`: later requests start a new load, and every waiting one gets `outcome`.
     pub fn finish(&self, key: &str, finisher: Finisher, outcome: Outcome) {
         let mut loading = self.loading();

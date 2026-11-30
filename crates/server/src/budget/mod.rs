@@ -144,6 +144,11 @@ impl Budget {
         self
     }
 
+    /// Whether a whole minute allows `calls` calls.
+    pub fn fits_a_minute(&self, calls: u32) -> bool {
+        calls <= self.limit_per_minute
+    }
+
     /// Reserves `calls` upstream calls for one request, all or none.
     pub async fn admit(&self, pool: &Pool, calls: u32) -> Result<(), Refusal> {
         if calls == 0 {

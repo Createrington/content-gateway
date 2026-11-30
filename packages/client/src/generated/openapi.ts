@@ -211,7 +211,8 @@ export interface paths {
      *     The files are read from the cache like `POST /v1/curseforge/mods/files`, and the CurseForge calls for the ones
      *     not kept count against the budget. Modrinth answers and CDN verdicts are kept for an hour, misses for 10
      *     minutes. No bytes pass through the gateway: the consumer downloads from the address given. A null `source` with
-     *     `retry` false means no source has the file; `retry` true means a source could not be asked this time. At worst
+     *     `retry` false means no source has the file; `retry` true means a source could not be asked this time, or what it
+     *     answered about the file could not be read. At worst
      *     a call takes 40 s: 10 s for CurseForge, 10 s for Modrinth and 20 s for the CDN checks.
      */
     post: operations["resolve"];
@@ -368,7 +369,10 @@ export interface components {
     Loader: "neoforge" | "forge" | "fabric";
     /** @description One build of a loader. */
     LoaderVersion: {
-      /** @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports. */
+      /**
+       * @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,
+       *     and for a NeoForge build whose own version does not name one.
+       */
       minecraft?: string | null;
       /** @description True for the build its maintainers recommend for the Minecraft version, where they say. */
       recommended: boolean;
@@ -1398,7 +1402,7 @@ export interface operations {
           "application/json": components["schemas"]["ApiError"];
         };
       };
-      /** @description The files need more CurseForge calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them */
+      /** @description The files need more CurseForge or Modrinth calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them */
       413: {
         headers: {
           [name: string]: unknown;

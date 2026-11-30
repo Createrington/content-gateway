@@ -280,6 +280,157 @@ async fn a_file_from_the_single_route_answers_a_later_batch() {
 }
 
 #[tokio::test]
+async fn a_file_kept_by_a_batch_stands_in_for_its_single_route() {
+    let mock = Mock::start(Duration::ZERO, |call, seen| {
+        if call == 0 {
+            curseforge(call, seen)
+        } else {
+            reply(503, "down")
+        }
+    })
+    .await;
+    let gateway = gateway(&mock);
+    post_json(
+        &gateway.router,
+        "/v1/curseforge/mods/files",
+        r#"{"fileIds":[50]}"#,
+    )
+    .await;
+    gateway.clock.advance(Batch::Files.found_ms());
+
+    let own = get(&gateway.router, "/v1/curseforge/mods/5/files/50").await;
+    assert_eq!(
+        (own.status, own.header("x-cache")),
+        (StatusCode::OK, Some("stale"))
+    );
+    assert_eq!(own.body, format!(r#"{{"data":{}}}"#, file_row(50)));
+    let other = get(&gateway.router, "/v1/curseforge/mods/6/files/50").await;
+    assert_eq!(other.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_single_file_joins_a_batch_already_loading_it() {
+    let (mock, gate) = Mock::held_when(|seen| seen.method == "POST", curseforge).await;
+    let gateway = gateway(&mock);
+    let batch = {
+        let router = gateway.router.clone();
+        tokio::spawn(async move {
+            post_json(&router, "/v1/curseforge/mods/files", r#"{"fileIds":[50]}"#).await
+        })
+    };
+    until("the batch to reach CurseForge", || mock.calls() == 1).await;
+    let single = {
+        let router = gateway.router.clone();
+        tokio::spawn(async move { get(&router, "/v1/curseforge/mods/5/files/50").await })
+    };
+    until("the single lookup joining it", || {
+        gateway.state.cache.joined() == 1
+    })
+    .await;
+    gate.open();
+    batch.await.unwrap();
+    let got = single.await.unwrap();
+    assert_eq!(got.header("x-cache"), Some("hit"));
+    assert_eq!(got.body, format!(r#"{{"data":{}}}"#, file_row(50)));
+    assert_eq!(mock.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_single_file_that_joined_a_failing_batch_does_not_wait_for_a_second_call() {
+    let (mock, gate) = Mock::held(|_, _| reply(503, "down")).await;
+    let gateway = gateway(&mock);
+    let batch = {
+        let router = gateway.router.clone();
+        tokio::spawn(async move {
+            post_json(&router, "/v1/curseforge/mods/files", r#"{"fileIds":[50]}"#).await
+        })
+    };
+    until("the batch to reach CurseForge", || mock.calls() == 1).await;
+    let single = {
+        let router = gateway.router.clone();
+        tokio::spawn(async move { get(&router, "/v1/curseforge/mods/5/files/50").await })
+    };
+    until("the single lookup joining it", || {
+        gateway.state.cache.joined() == 1
+    })
+    .await;
+    gate.open();
+    batch.await.unwrap();
+    let got = single.await.unwrap();
+    assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(got.body, "down");
+    assert_eq!(mock.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_single_file_that_joined_a_refused_batch_makes_its_own_call() {
+    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let gateway = gateway_with(
+        &mock,
+        GatewayWith {
+            limit: 2,
+            ..GatewayWith::default()
+        },
+    );
+    get(&gateway.router, "/v1/curseforge/mods/1").await;
+    let ids: Vec<String> = (1..=150).map(|id| id.to_string()).collect();
+    let batch = format!(r#"{{"fileIds":[{}]}}"#, ids.join(","));
+    let (refused, single) = tokio::join!(
+        post_json(&gateway.router, "/v1/curseforge/mods/files", &batch),
+        get(&gateway.router, "/v1/curseforge/mods/5/files/50"),
+    );
+    assert_eq!(gateway.state.cache.joined(), 1);
+    assert_eq!(refused.json()["code"], "BUDGET_SPENT");
+    assert_eq!(single.status, StatusCode::OK);
+    assert_eq!(single.body, format!(r#"{{"data":{}}}"#, file_row(50)));
+}
+
+#[tokio::test]
+async fn a_404_under_another_project_leaves_the_shared_file_alone() {
+    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let gateway = gateway(&mock);
+    let other = get(&gateway.router, "/v1/curseforge/mods/6/files/50").await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    let batch = post_json(
+        &gateway.router,
+        "/v1/curseforge/mods/files",
+        r#"{"fileIds":[50]}"#,
+    )
+    .await;
+    assert_eq!(batch.body, format!(r#"{{"data":[{}]}}"#, file_row(50)));
+    let again = get(&gateway.router, "/v1/curseforge/mods/6/files/50").await;
+    assert_eq!(
+        (again.status, again.header("x-cache")),
+        (StatusCode::NOT_FOUND, Some("hit"))
+    );
+}
+
+#[tokio::test]
+async fn a_file_from_the_single_route_is_kept_once() {
+    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let gateway = gateway(&mock);
+    let uri = "/v1/curseforge/mods/5/files/50";
+    get(&gateway.router, uri).await;
+    assert!(gateway.state.cache.get("file:50").is_some());
+    assert!(gateway.state.cache.get("mods/5/files/50?").is_none());
+    assert_eq!(
+        get(&gateway.router, uri).await.header("x-cache"),
+        Some("hit")
+    );
+
+    gateway.clock.advance(Batch::Files.found_ms());
+    assert_eq!(
+        get(&gateway.router, uri).await.header("x-cache"),
+        Some("miss")
+    );
+    assert_eq!(
+        get(&gateway.router, uri).await.header("x-cache"),
+        Some("hit")
+    );
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
 async fn a_batch_joins_a_single_lookup_already_running() {
     let (mock, gate) = Mock::held(curseforge).await;
     let gateway = gateway(&mock);
@@ -671,7 +822,7 @@ async fn answers_kept_in_redis_are_hits_after_a_restart() {
     get(&before.router, "/v1/curseforge/mods/3/files/30").await;
 
     let store = redis.open();
-    let written: Vec<String> = ["mod:1", "mod:2", "mod:1000", "mods/3/files/30?", "file:30"]
+    let written: Vec<String> = ["mod:1", "mod:2", "mod:1000", "file:30"]
         .iter()
         .map(|key| store.key(&format!("cache:{key}")))
         .collect();

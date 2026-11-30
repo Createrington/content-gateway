@@ -62,7 +62,7 @@ The call is sent again after each refusal that fits in what is left of `waitUpTo
 
 ### Timeouts and connections
 
-Every request is abandoned after `timeoutMs`, 15 s by default. The gateway gives CurseForge 10 s before it answers `504` or a stale answer, so keep the client's timeout above that: a stalled call then comes back as the gateway's answer instead of a `TimeoutError` here. Node's `fetch` keeps connections to the gateway open between calls; pass your own `fetch` to change that or to test.
+Every request is abandoned after `timeoutMs`, 15 s by default. The gateway gives CurseForge and Modrinth 10 s before it answers `504` or a stale answer, and its version routes wait 12 s in all, so keep the client's timeout above that (`resolve()` has its own, longer one): a stalled call then comes back as the gateway's answer instead of a `TimeoutError` here. Node's `fetch` keeps connections to the gateway open between calls; pass your own `fetch` to change that or to test.
 
 ### Schemas
 

@@ -113,6 +113,7 @@ impl AppState {
                 &addresses.fabric_meta,
                 &config.user_agent,
                 timeouts.meta,
+                timeouts.meta_wait,
             )?,
             cache: AnswerCache::new(redis),
             clock,
@@ -146,7 +147,8 @@ impl Default for Addresses {
     }
 }
 
-/// How long each upstream client waits for an answer, and how long `resolve` waits for all its CDN checks.
+/// How long each upstream client waits for an answer, how long `resolve` waits for all its CDN checks, and how long a
+/// version route waits for all its sources.
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
     pub curseforge: Duration,
@@ -154,6 +156,7 @@ pub struct Timeouts {
     pub cdn: Duration,
     pub cdn_wait: Duration,
     pub meta: Duration,
+    pub meta_wait: Duration,
 }
 
 impl Default for Timeouts {
@@ -164,6 +167,7 @@ impl Default for Timeouts {
             cdn: resolve::CDN_TIMEOUT,
             cdn_wait: resolve::CDN_WAIT,
             meta: versions::TIMEOUT,
+            meta_wait: versions::WAIT,
         }
     }
 }
