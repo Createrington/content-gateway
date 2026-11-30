@@ -6,6 +6,7 @@ use std::{
     str::FromStr,
 };
 
+use axum::http::HeaderValue;
 use redis::{ConnectionInfo, IntoConnectionInfo};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -81,16 +82,18 @@ impl fmt::Debug for Token {
 
 /// The CurseForge API key. Its `Debug` output never shows the value.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ApiKey(String);
+pub struct ApiKey(HeaderValue);
 
 impl ApiKey {
-    #[cfg(test)]
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+    /// The key as a sensitive header value, or `None` when no header can carry it.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut header = HeaderValue::from_str(value).ok()?;
+        header.set_sensitive(true);
+        Some(Self(header))
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn header(&self) -> HeaderValue {
+        self.0.clone()
     }
 }
 
@@ -159,6 +162,8 @@ pub enum ConfigError {
         "{API_KEY_ENV} must be set to the CurseForge API key the gateway calls CurseForge with"
     )]
     NoApiKey,
+    #[error("{API_KEY_ENV} must be printable ASCII, which is all a header can carry")]
+    ApiKey,
     #[error("{CONSUMERS_ENV} or {TOKEN_ENV} must be set so that something can call the gateway")]
     NoConsumers,
     #[error("{CONSUMERS_ENV} and {TOKEN_ENV} are both set, set only one of them")]
@@ -277,8 +282,8 @@ impl Config {
         validate_consumers(&consumers)?;
 
         let curseforge_api_key = lookup(API_KEY_ENV)
-            .map(ApiKey)
-            .ok_or(ConfigError::NoApiKey)?;
+            .ok_or(ConfigError::NoApiKey)
+            .and_then(|key| ApiKey::parse(&key).ok_or(ConfigError::ApiKey))?;
 
         let user_agent = match [USER_AGENT_ENV, MODRINTH_USER_AGENT_ENV]
             .into_iter()

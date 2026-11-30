@@ -221,8 +221,11 @@ fn needs_a_curseforge_api_key_and_keeps_it_out_of_debug_output() {
             Err(ConfigError::NoApiKey)
         );
     }
+    let unsendable = config_with_token(&[(API_KEY_ENV, "se\ncret")]).unwrap_err();
+    assert_eq!(unsendable, ConfigError::ApiKey);
+    assert!(!unsendable.to_string().contains("cret"));
     let config = config_with_token(&[]).unwrap();
-    assert_eq!(config.curseforge_api_key.as_str(), API_KEY);
+    assert_eq!(config.curseforge_api_key.header(), API_KEY);
     assert!(!format!("{config:?}").contains(API_KEY));
 }
 
@@ -430,7 +433,7 @@ fn trims_every_value() {
         (config.budget_per_minute, config.budget_history_days),
         (100, 30)
     );
-    assert_eq!(config.curseforge_api_key.as_str(), "key");
+    assert_eq!(config.curseforge_api_key.header(), "key");
     assert_eq!(config.user_agent, "my-app/1.0");
     assert_eq!(
         config_from(&[(TOKEN_ENV, " too-short ")]),

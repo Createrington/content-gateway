@@ -90,12 +90,10 @@ impl Upstream {
         user_agent: &str,
         timeout: Duration,
     ) -> reqwest::Result<Self> {
+        let base = base.into();
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(timeout)
-                .user_agent(user_agent)
-                .build()?,
-            base: base.into(),
+            client: client(&[&base], user_agent, timeout)?,
+            base,
             key,
             source,
         })
@@ -118,7 +116,7 @@ impl Upstream {
             .request(method, url)
             .header(ACCEPT, "application/json");
         if let Some(key) = &self.key {
-            request = request.header("x-api-key", key.as_str());
+            request = request.header("x-api-key", key.header());
         }
         if !body.is_empty() {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
@@ -129,6 +127,21 @@ impl Upstream {
             .map_err(|error| failure(error, self.source.name()))?;
         read(response, self.source.name()).await
     }
+}
+
+/// A client for the APIs at `bases`. It passes a redirect back instead of following it, since a custom header such as
+/// CurseForge's key would go along to whatever host the answer names, and calls only https when every base is https.
+pub fn client(
+    bases: &[&str],
+    user_agent: &str,
+    timeout: Duration,
+) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(bases.iter().all(|base| base.starts_with("https://")))
+        .build()
 }
 
 /// An answer read up to the size the gateway keeps, with its `Retry-After` or `X-Ratelimit-Reset`.
@@ -222,5 +235,16 @@ mod tests {
 
         let kept = read(response(None, vec![b'x'; MAX_ANSWER_BYTES]), "Modrinth").await;
         assert_eq!(kept.unwrap().answer.body.len(), MAX_ANSWER_BYTES);
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_called_only_when_a_base_names_it() {
+        let https = client(&["https://127.0.0.1:9"], "test", Duration::from_secs(1)).unwrap();
+        let refused = https.get("http://127.0.0.1:9").send().await.unwrap_err();
+        assert!(refused.is_builder(), "{refused:?}");
+
+        let http = client(&["http://127.0.0.1:9"], "test", Duration::from_secs(1)).unwrap();
+        let tried = http.get("http://127.0.0.1:9").send().await.unwrap_err();
+        assert!(!tried.is_builder(), "{tried:?}");
     }
 }
