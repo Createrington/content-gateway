@@ -228,7 +228,6 @@ struct Write {
     entry: Arc<Entry>,
 }
 
-/// The queue of the one task that writes entries to Redis, so two writes of a key land in the order they were made.
 struct Writer {
     queue: mpsc::Sender<Write>,
     full: Arc<AtomicBool>,
@@ -292,7 +291,6 @@ async fn send(store: &RedisStore, pipeline: redis::Pipeline) {
         .await;
 }
 
-/// What an entry counts against `MAX_BYTES`: its key and body, and about what its own structures and the cache's take.
 fn weight(key: &str, kept: &Kept) -> u32 {
     let bytes = ENTRY_OVERHEAD + key.len() + kept.entry.answer.body.len();
     u32::try_from(bytes).unwrap_or(u32::MAX)
@@ -405,7 +403,6 @@ impl AnswerCache {
         entries
     }
 
-    /// Keeps an entry read from Redis, unless memory was given one meanwhile, which is newer. Answers the kept one.
     fn restore(&self, key: &str, entry: Arc<Entry>, now_ms: u64) -> Arc<Entry> {
         let restored = Kept::until_stale(entry, now_ms);
         let kept = self
