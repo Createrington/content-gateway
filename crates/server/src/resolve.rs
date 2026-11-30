@@ -64,7 +64,7 @@ impl Cdn {
             self.base,
             file_id / 1000,
             file_id % 1000,
-            encoded(file_name)
+            passthrough::encoded(file_name.as_bytes())
         )
     }
 
@@ -76,18 +76,6 @@ impl Cdn {
             .and_then(|value| value.to_str().ok()?.parse().ok());
         Ok((response.status(), length))
     }
-}
-
-fn encoded(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for byte in name.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// The body of `POST /v1/resolve`.

@@ -94,6 +94,51 @@ async fn the_order_of_query_parameters_does_not_matter_to_the_cache() {
     assert_eq!(mock.calls(), 2);
 }
 
+#[test]
+fn one_query_has_one_key_however_it_is_encoded() {
+    let key = |query| cache_key("mods/search", Some(query));
+    assert_eq!(key("a=x%20y%7e%2A"), key("a=x+y~*"));
+    assert_eq!(key("%61=1&b=2"), key("b=2&&a=1"));
+    assert_eq!(key("a=%C3%BC"), key("a=\u{fc}"));
+    assert_eq!(key("a=b=c"), key("a=b%3Dc"));
+    assert_eq!(key("a=1&b=2"), "mods/search?a=1&b=2");
+}
+
+#[test]
+fn different_queries_have_different_keys() {
+    let key = |query| cache_key("mods/search", Some(query));
+    for (one, other) in [
+        ("slug=x&slug=y", "slug=y&slug=x"),
+        ("a=1%262", "a=1&2"),
+        ("a=%2B", "a=+"),
+        ("a=A", "a=a"),
+        ("a", "a="),
+        ("a=%zz", "a=%25zz"),
+        ("a=%", "a=%25"),
+        ("a=%%34", "a=%4"),
+        ("a%3Db=c", "a=b=c"),
+        ("%61=%zz&a=1", "a=1&%61=%zz"),
+    ] {
+        assert_ne!(key(one), key(other), "{one} {other}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_encoded_another_way_is_a_hit_and_goes_out_as_sent() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let gateway = gateway(&mock);
+    let sent = "/mods/search?searchFilter=a%20b%7E*&gameId=432";
+    get(&gateway.router, &format!("/v1/curseforge{sent}")).await;
+    let again = get(
+        &gateway.router,
+        "/v1/curseforge/mods/search?gameId=432&searchFilter=a+b~%2A",
+    )
+    .await;
+    assert_eq!(again.header("x-cache"), Some("hit"));
+    assert_eq!(mock.calls(), 1);
+    assert_eq!(mock.seen()[0].uri, format!("/v1{sent}"));
+}
+
 #[tokio::test]
 async fn no_cache_asks_curseforge_again_and_keeps_the_new_answer() {
     let mock = Mock::start(Duration::ZERO, |call, _| {

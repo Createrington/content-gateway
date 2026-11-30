@@ -129,7 +129,7 @@ The gateway's own answers are described by [`openapi.json`](openapi.json), which
 
 `/v1/curseforge/<path>` sends the request to `https://api.curseforge.com/v1/<path>` with the same query string and body and the gateway's key, and answers with CurseForge's status, content type and body as they came. Every call that reaches CurseForge counts against the budget of the request's pool. A path is segments of letters, digits, `-` and `_`; anything else answers `400 INVALID_PATH`. A redirect is passed back with its status and body (without its `Location`) instead of being followed, so the key never leaves for another host.
 
-These answers are kept and given again while they are fresh, marked `X-Cache: hit` (`miss` when CurseForge was asked). The order of query parameters does not matter. Requests for an answer that is being fetched wait for it and share it. A call that has started always finishes, is counted and is kept, also when the request that started it goes away.
+These answers are kept and given again while they are fresh, marked `X-Cache: hit` (`miss` when CurseForge was asked). The order of query parameters and how they are percent-encoded do not matter, only the order of the values of a repeated parameter does. Requests for an answer that is being fetched wait for it and share it. A call that has started always finishes, is counted and is kept, also when the request that started it goes away.
 
 | Route (under `/v1/curseforge`)                                          | Fresh  | Not found (404) |
 | ----------------------------------------------------------------------- | ------ | --------------- |
