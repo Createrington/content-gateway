@@ -14,7 +14,7 @@ import type {
   paths,
 } from "./gateway.js";
 
-/** How long one request to the gateway may take, above the 10 s the gateway gives an upstream. */
+/** How long one request to the gateway may take, above the 12 s its version routes wait at most and the 10 s it gives an upstream. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
 
 /** How long `resolve()` may take unless its options say otherwise, above the gateway's 40 s worst case. */

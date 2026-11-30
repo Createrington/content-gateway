@@ -1,5 +1,9 @@
 # content-gateway-client
 
+## 0.3.1
+
+The timeout's documentation names the gateway's real limits: 12 s in all for its version routes, 10 s for CurseForge and Modrinth, 40 s for `resolve`.
+
 ## 0.3.0
 
 `ContentGatewayError.retry_after` gives `retry_after_ms` in seconds, the unit of `timeout` and `wait_up_to`.
