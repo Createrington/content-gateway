@@ -100,7 +100,8 @@ pub struct How {
     pub deadline: Option<Instant>,
 }
 
-fn is_another_request_s_refusal(failure: &LoadFailure) -> bool {
+/// Whether a load failed because the request that started it was refused, which says nothing about others.
+pub fn is_another_request_s_refusal(failure: &LoadFailure) -> bool {
     matches!(
         failure,
         LoadFailure::Refused(Refusal::Spent { .. } | Refusal::TooLarge { .. })

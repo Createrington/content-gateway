@@ -275,17 +275,24 @@ impl Get {
             let now = state.clock.now_ms();
             let kept = state.cache.lookup(&shared, now).await;
             let kept = kept.filter(|entry| file_of(owner, entry));
-            let given = match &kept {
-                Some(entry) if !self.how.forced && entry.is_fresh(now) => Some(entry.clone()),
-                _ => self.batch_loading(&shared, owner).await,
+            let given = match kept {
+                Some(entry) if !self.how.forced && entry.is_fresh(now) => Some(Ok(entry)),
+                Some(_) => {
+                    self.key = shared;
+                    project = Some(owner);
+                    None
+                }
+                None => self.batch_loading(&shared).await,
             };
-            if let Some(entry) = given {
-                budget.record_hit(&pool);
-                return respond(&entry.answer, CacheStatus::Hit);
-            }
-            if kept.is_some() {
-                self.key = shared;
-                project = Some(owner);
+            match given {
+                Some(Ok(entry)) if file_of(owner, &entry) => {
+                    budget.record_hit(&pool);
+                    return respond(&entry.answer, CacheStatus::Hit);
+                }
+                Some(Err(failure)) if !load::is_another_request_s_refusal(&failure) => {
+                    return failed(failure, &pool, source);
+                }
+                _ => {}
             }
         }
         let read = move |entry: &Arc<Entry>| {
@@ -303,11 +310,14 @@ impl Get {
         }
     }
 
-    async fn batch_loading(&self, shared: &str, project: u64) -> Option<Arc<Entry>> {
+    async fn batch_loading(&self, shared: &str) -> Option<Result<Arc<Entry>, LoadFailure>> {
         let load_key = load_key(shared.to_owned(), self.how.forced);
         let waiting = self.state.cache.running(&load_key)?;
-        let loaded = AnswerCache::wait(waiting).await?.loaded.ok()?;
-        file_of(project, &loaded).then_some(loaded)
+        Some(
+            AnswerCache::wait(waiting)
+                .await
+                .map_or(Err(LoadFailure::Lost), |outcome| outcome.loaded),
+        )
     }
 
     async fn fetch(self) -> Outcome {

@@ -336,6 +336,56 @@ async fn a_single_file_joins_a_batch_already_loading_it() {
 }
 
 #[tokio::test]
+async fn a_single_file_that_joined_a_failing_batch_does_not_wait_for_a_second_call() {
+    let (mock, gate) = Mock::held(|_, _| reply(503, "down")).await;
+    let gateway = gateway(&mock);
+    let batch = {
+        let router = gateway.router.clone();
+        tokio::spawn(async move {
+            post_json(&router, "/v1/curseforge/mods/files", r#"{"fileIds":[50]}"#).await
+        })
+    };
+    until("the batch to reach CurseForge", || mock.calls() == 1).await;
+    let single = {
+        let router = gateway.router.clone();
+        tokio::spawn(async move { get(&router, "/v1/curseforge/mods/5/files/50").await })
+    };
+    until("the single lookup joining it", || {
+        gateway.state.cache.joined() == 1
+    })
+    .await;
+    gate.open();
+    batch.await.unwrap();
+    let got = single.await.unwrap();
+    assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(got.body, "down");
+    assert_eq!(mock.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_single_file_that_joined_a_refused_batch_makes_its_own_call() {
+    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let gateway = gateway_with(
+        &mock,
+        GatewayWith {
+            limit: 2,
+            ..GatewayWith::default()
+        },
+    );
+    get(&gateway.router, "/v1/curseforge/mods/1").await;
+    let ids: Vec<String> = (1..=150).map(|id| id.to_string()).collect();
+    let batch = format!(r#"{{"fileIds":[{}]}}"#, ids.join(","));
+    let (refused, single) = tokio::join!(
+        post_json(&gateway.router, "/v1/curseforge/mods/files", &batch),
+        get(&gateway.router, "/v1/curseforge/mods/5/files/50"),
+    );
+    assert_eq!(gateway.state.cache.joined(), 1);
+    assert_eq!(refused.json()["code"], "BUDGET_SPENT");
+    assert_eq!(single.status, StatusCode::OK);
+    assert_eq!(single.body, format!(r#"{{"data":{}}}"#, file_row(50)));
+}
+
+#[tokio::test]
 async fn a_404_under_another_project_leaves_the_shared_file_alone() {
     let mock = Mock::start(Duration::ZERO, curseforge).await;
     let gateway = gateway(&mock);
