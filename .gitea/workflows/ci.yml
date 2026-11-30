@@ -118,7 +118,7 @@ jobs:
     timeout-minutes: 45
     services:
       content-gateway-test-redis:
-        image: redis:8.10-alpine
+        image: redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
     env:
       CONTENT_GATEWAY_TEST_REDIS_URL: redis://content-gateway-test-redis:6379/0
     steps:

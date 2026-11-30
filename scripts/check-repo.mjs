@@ -22,6 +22,19 @@ export function lockedVersion(cargoLock, name) {
   return block ? (/\nversion = "([^"]+)"/.exec(block)?.[1] ?? null) : null;
 }
 
+export function rustToolchainProblems(dockerfile, toolchain) {
+  const image = /^FROM (?:--\S+ )*rust:([^\s@-]+)-alpine/m.exec(
+    dockerfile,
+  )?.[1];
+  const channel = /^channel\s*=\s*"([^"]+)"/m.exec(toolchain)?.[1];
+  if (!image) return ["Dockerfile names no rust:X-alpine image"];
+  if (!channel) return ["rust-toolchain.toml names no channel"];
+  if (image === channel) return [];
+  return [
+    `Dockerfile builds with Rust ${image} and rust-toolchain.toml says ${channel}: they are one toolchain`,
+  ];
+}
+
 export function envNames(configRs) {
   return [...configRs.matchAll(/const \w+_ENV: &str = "([A-Z][A-Z0-9_]*)";/g)]
     .map((match) => match[1])
@@ -119,6 +132,7 @@ function packageLicenceProblems() {
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const problems = [
     ...versionProblems(),
+    ...rustToolchainProblems(read("Dockerfile"), read("rust-toolchain.toml")),
     ...emDashProblems(),
     ...envProblems(),
     ...packageLicenceProblems(),
@@ -126,6 +140,6 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exit(1);
   console.log(
-    "Versions agree, no tracked file holds an em dash, every variable is documented, and every package licence is the root one",
+    "Versions agree, the Dockerfile builds with the pinned toolchain, no tracked file holds an em dash, every variable is documented, and every package licence is the root one",
   );
 }

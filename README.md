@@ -217,7 +217,7 @@ The Python client's checks (ruff, mypy, pytest and its generate check) run with 
 
 Every pull request runs these checks in CI. The same jobs exist as a Gitea Actions workflow (`.gitea/workflows/ci.yml`) and as a GitHub Actions workflow (`.github/workflows/ci.yml`), sharing the composite actions under `.ci/actions`, so the checks are the same wherever the repository is hosted.
 
-The budget's tests also run against a real Redis when `CONTENT_GATEWAY_TEST_REDIS_URL` names one, for example `docker run --rm -p 127.0.0.1:6390:6379 redis:8.10-alpine` and `CONTENT_GATEWAY_TEST_REDIS_URL=redis://127.0.0.1:6390/0 cargo test`. Each test uses its own key prefix and deletes its keys; CI runs them against a throwaway Redis.
+The budget's tests also run against a real Redis when `CONTENT_GATEWAY_TEST_REDIS_URL` names one, for example `docker run --rm -p 127.0.0.1:6390:6379 redis` and `CONTENT_GATEWAY_TEST_REDIS_URL=redis://127.0.0.1:6390/0 cargo test`. Each test uses its own key prefix and deletes its keys; CI runs them against a throwaway Redis.
 
 ### Running your own copy of the workflows
 
