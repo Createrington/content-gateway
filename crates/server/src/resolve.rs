@@ -209,7 +209,6 @@ struct Candidate {
     size: u64,
 }
 
-/// Modrinth's links by SHA-1, and the SHA-1s Modrinth could not be asked about.
 #[derive(Default)]
 struct ModrinthLinks {
     links: HashMap<String, String>,
