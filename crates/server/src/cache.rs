@@ -11,10 +11,11 @@ use axum::{
 use moka::{Expiry, sync::Cache};
 use tokio::sync::watch;
 
-use crate::redis_store::RedisStore;
+use crate::{clock::DAY_MS, redis_store::RedisStore};
 
-const STALE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+const STALE_FOR_MS: u64 = DAY_MS;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
+const ENTRY_OVERHEAD: usize = 512;
 const FORMAT: u8 = 1;
 
 /// One answer an upstream gave, kept as it came: status, content type and body bytes.
@@ -87,15 +88,21 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Kept past its fresh time to stand in for a failure, unless it is a 404: its stale time is its fresh time.
     pub fn new(answer: Answer, now_ms: u64, fresh_ms: u64) -> Self {
         let fresh_until_ms = now_ms + fresh_ms;
+        let stale_ms = if answer.status == StatusCode::NOT_FOUND {
+            0
+        } else {
+            STALE_FOR_MS
+        };
         Self {
             answer,
             row: None,
             owner: None,
             stored_at_ms: now_ms,
             fresh_until_ms,
-            stale_until_ms: fresh_until_ms + u64::try_from(STALE_FOR.as_millis()).unwrap_or(0),
+            stale_until_ms: fresh_until_ms + stale_ms,
         }
     }
 
@@ -197,6 +204,12 @@ impl Kept {
     }
 }
 
+/// What an entry counts against `MAX_BYTES`: its key and body, and about what its own structures and the cache's take.
+fn weight(key: &str, kept: &Kept) -> u32 {
+    let bytes = ENTRY_OVERHEAD + key.len() + kept.entry.answer.body.len();
+    u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
 struct KeepUntilStale;
 
 impl Expiry<String, Kept> for KeepUntilStale {
@@ -232,9 +245,7 @@ impl AnswerCache {
         Self {
             entries: Cache::builder()
                 .max_capacity(MAX_BYTES)
-                .weigher(|key: &String, kept: &Kept| {
-                    u32::try_from(key.len() + kept.entry.answer.body.len()).unwrap_or(u32::MAX)
-                })
+                .weigher(|key: &String, kept: &Kept| weight(key, kept))
                 .expire_after(KeepUntilStale)
                 .build(),
             loading: Mutex::default(),
@@ -676,7 +687,7 @@ mod tests {
                 0,
             )
             .await;
-        let past_stale = 1_000 + u64::try_from(STALE_FOR.as_millis()).unwrap();
+        let past_stale = 1_000 + STALE_FOR_MS;
         assert_eq!(
             AnswerCache::new(Some(store.clone()))
                 .lookup("mod:1", past_stale)
@@ -693,6 +704,25 @@ mod tests {
         );
         assert!(after_restart.get("mod:1").is_some());
         redis.forget().await;
+    }
+
+    #[test]
+    fn an_entry_weighs_its_overhead_its_key_and_its_body() {
+        let weighed = |entry: Arc<Entry>| weight("mod:1", &Kept::until_stale(entry, 0));
+        let overhead = u32::try_from(ENTRY_OVERHEAD).unwrap();
+        let not_found = Arc::new(Entry::new(Answer::not_found(), 0, 1_000));
+        assert_eq!(weighed(not_found), overhead + 5);
+        assert_eq!(weighed(entry("one")), overhead + 5 + 3);
+    }
+
+    #[test]
+    fn a_404_stands_in_for_nothing_once_it_is_no_longer_fresh() {
+        let not_found = Entry::new(Answer::not_found(), 0, 1_000);
+        assert!(not_found.can_stand_in(999));
+        assert!(!not_found.can_stand_in(1_000));
+        let found = entry("one");
+        assert!(found.can_stand_in(1_000 + STALE_FOR_MS - 1));
+        assert!(!found.can_stand_in(1_000 + STALE_FOR_MS));
     }
 
     #[tokio::test]

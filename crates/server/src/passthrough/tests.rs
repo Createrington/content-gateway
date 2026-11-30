@@ -263,6 +263,23 @@ async fn a_stale_answer_is_served_when_curseforge_fails() {
 }
 
 #[tokio::test]
+async fn a_404_is_not_served_stale_when_curseforge_fails() {
+    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+        0 => reply(404, ""),
+        _ => reply(503, "down"),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let found = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    assert_eq!(found.status, StatusCode::NOT_FOUND);
+
+    gateway.clock.advance(DAY_MS);
+    let failed = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.body, "down");
+}
+
+#[tokio::test]
 async fn a_stale_answer_is_served_when_the_budget_refuses() {
     let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
     let gateway = gateway_with(

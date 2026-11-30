@@ -72,7 +72,8 @@ pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
 /// The query string goes to CurseForge as it came, and the answer comes back with CurseForge's status, content type
 /// and body, marked `X-Cache`. The routes of the cache table are kept for their fresh time; every other route is
 /// asked each time. `Cache-Control: no-cache` asks CurseForge again and keeps the new answer. A kept answer that is
-/// no longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails.
+/// no longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails, unless it is
+/// a 404.
 #[utoipa::path(
     get,
     operation_id = "curseforge_get",
