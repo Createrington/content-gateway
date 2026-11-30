@@ -208,11 +208,16 @@ impl Lists {
     }
 }
 
-fn version_order(version: &str) -> Vec<u64> {
-    version
-        .split(['.', '-', '+'])
-        .map(|part| part.parse().unwrap_or(0))
-        .collect()
+fn version_order(version: &str) -> (Vec<u64>, bool, Vec<u64>) {
+    let numbers = |text: &str| {
+        text.split(['.', '-', '+'])
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    match version.split_once(['-', '+']) {
+        Some((release, suffix)) => (numbers(release), false, numbers(suffix)),
+        None => (numbers(version), true, Vec::new()),
+    }
 }
 
 #[cfg(test)]

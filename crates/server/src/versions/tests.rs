@@ -667,7 +667,7 @@ async fn neoforge_builds_are_listed_by_version_and_one_that_maps_to_none_is_in_n
     let mock = Mock::start(Duration::ZERO, |call, seen| match seen.uri.as_str() {
         NEOFORGE_PATH => reply(
             200,
-            r#"{"versions":["0.25w14craftmine.3-beta","20.4.80","odd-1","21.1.72","26.1.0.0-alpha.10+snapshot-6","26.1.0.0-alpha.9+snapshot-6","26.1.0.1","21.1.73"]}"#,
+            r#"{"versions":["0.25w14craftmine.3-beta","20.4.80","odd-1","21.1.72","26.1.0.0-alpha.10+snapshot-6","26.1.0.0-alpha.9+snapshot-6","26.1.0.1","26.1.0.0","26.1.0.1-beta","21.1.73"]}"#,
         ),
         _ => sources(call, seen),
     })
@@ -680,19 +680,24 @@ async fn neoforge_builds_are_listed_by_version_and_one_that_maps_to_none_is_in_n
         ids(&all),
         [
             "26.1.0.1",
+            "26.1.0.1-beta",
+            "26.1.0.0",
             "26.1.0.0-alpha.10+snapshot-6",
             "26.1.0.0-alpha.9+snapshot-6",
             "21.1.73",
             "21.1.72",
             "20.4.80",
-            "odd-1",
-            "0.25w14craftmine.3-beta"
+            "0.25w14craftmine.3-beta",
+            "odd-1"
         ]
     );
     let narrowed = get(&gateway.router, &format!("{builds}?minecraft=1.21.1")).await;
     assert_eq!(ids(&narrowed.json()), ["21.1.73", "21.1.72"]);
     let release = get(&gateway.router, &format!("{builds}?minecraft=26.1")).await;
-    assert_eq!(ids(&release.json()), ["26.1.0.1"]);
+    assert_eq!(
+        ids(&release.json()),
+        ["26.1.0.1", "26.1.0.1-beta", "26.1.0.0"]
+    );
     let versions = get(
         &gateway.router,
         "/v1/minecraft/versions?loader=neoforge&type=all",
