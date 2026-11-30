@@ -44,15 +44,15 @@ impl Meta {
         user_agent: &str,
         timeout: Duration,
     ) -> reqwest::Result<Self> {
+        let (mojang, neoforge, forge, fabric) =
+            (mojang.into(), neoforge.into(), forge.into(), fabric.into());
+        let bases = [&mojang, &neoforge, &forge, &fabric].map(String::as_str);
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(timeout)
-                .user_agent(user_agent)
-                .build()?,
-            mojang: mojang.into(),
-            neoforge: neoforge.into(),
-            forge: forge.into(),
-            fabric: fabric.into(),
+            client: upstream::client(&bases, user_agent, timeout)?,
+            mojang,
+            neoforge,
+            forge,
+            fabric,
         })
     }
 

@@ -144,6 +144,42 @@ async fn refuses_a_bad_hash_or_body() {
     assert_eq!(mock.calls(), 0);
 }
 
+#[test]
+fn each_version_of_a_batch_keeps_its_own_bytes_only() {
+    let body = format!(
+        r#"{{"{JEI}":{{"id":"a"}},"{}":{{"id":"b"}}}}"#,
+        "0".repeat(40)
+    );
+    let answer = Answer::json(body);
+    let whole = answer.body.as_ptr_range();
+    let entries = VersionFiles.split(&answer, 0).unwrap();
+    assert_eq!(entries.len(), 2);
+    for (_, entry) in entries {
+        assert_eq!(entry.answer.body.len(), r#"{"id":"a"}"#.len());
+        assert!(!whole.contains(&entry.answer.body.as_ptr()));
+        assert_eq!(entry.row, Some(entry.answer.body));
+    }
+}
+
+#[tokio::test]
+async fn a_404_is_not_given_stale_when_modrinth_fails() {
+    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+        0 => reply(200, "{}"),
+        _ => reply(500, "down"),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let uri = format!("/v1/modrinth/version_file/{JEI}");
+    assert_eq!(
+        get(&gateway.router, &uri).await.status,
+        StatusCode::NOT_FOUND
+    );
+    gateway.clock.advance(NOT_FOUND_MS);
+    let failed = get(&gateway.router, &uri).await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failed.body, "down");
+}
+
 #[tokio::test]
 async fn a_failure_passes_through_and_a_kept_answer_is_given_stale() {
     let mock = Mock::start(Duration::ZERO, |call, _| {

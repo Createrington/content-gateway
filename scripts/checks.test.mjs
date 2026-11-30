@@ -8,13 +8,15 @@ import {
   licenceProblems,
   linesWith,
   lockedVersion,
+  rustToolchainProblems,
   versionIn,
 } from "./check-repo.mjs";
 
 test("a subject with a listed type and scope, or no scope, passes", () => {
   assert.equal(subjectProblem("fix(server): keep the hold"), null);
-  assert.equal(subjectProblem("chore: run ci weekly"), null);
+  assert.equal(subjectProblem("chore: run ci on pull requests"), null);
   assert.equal(subjectProblem("docs(client): name the CDN host"), null);
+  assert.equal(subjectProblem("chore: update redis image"), null);
 });
 
 test("a subject outside the list names what is wrong", () => {
@@ -63,6 +65,29 @@ test("lockedVersion finds the named package", () => {
   ].join("\n");
   assert.equal(lockedVersion(lock, "content-gateway"), "0.1.7");
   assert.equal(lockedVersion(lock, "tokio"), null);
+});
+
+test("the Dockerfile's Rust image must be the toolchain's channel", () => {
+  const toolchain = '[toolchain]\nchannel = "1.99.1"\n';
+  const digest = `@sha256:${"a".repeat(64)}`;
+  for (const image of ["rust:1.99.1-alpine", `rust:1.99.1-alpine${digest}`]) {
+    assert.deepEqual(
+      rustToolchainProblems(`# x\nFROM ${image} AS build\n`, toolchain),
+      [],
+    );
+  }
+  assert.match(
+    rustToolchainProblems("FROM rust:1.98.0-alpine AS build", toolchain)[0],
+    /1\.98\.0.*1\.99\.1/,
+  );
+  assert.match(
+    rustToolchainProblems("FROM scratch", toolchain)[0],
+    /no rust:X-alpine image/,
+  );
+  assert.match(
+    rustToolchainProblems("FROM rust:1.99.1-alpine", "[toolchain]")[0],
+    /no channel/,
+  );
 });
 
 test("envNames reads the variable constants of config.rs", () => {

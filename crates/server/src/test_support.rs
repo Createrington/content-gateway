@@ -204,7 +204,7 @@ pub(crate) fn config(consumers: Vec<Consumer>, limit: u32) -> Config {
         modrinth_per_minute: limit,
         budget_history_days: DEFAULT_HISTORY_DAYS,
         redis_url: None,
-        curseforge_api_key: ApiKey::new(KEY),
+        curseforge_api_key: ApiKey::parse(KEY).unwrap(),
         user_agent: USER_AGENT.to_owned(),
     }
 }

@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -8,13 +11,21 @@ use axum::{
     body::Bytes,
     http::{HeaderValue, StatusCode},
 };
-use moka::{Expiry, sync::Cache};
-use tokio::sync::watch;
+use moka::{
+    Expiry,
+    ops::compute::{CompResult, Op},
+    sync::Cache,
+};
+use tokio::sync::{mpsc, watch};
 
-use crate::redis_store::RedisStore;
+use crate::{clock::DAY_MS, redis_store::RedisStore};
 
-const STALE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+const STALE_FOR_MS: u64 = DAY_MS;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
+const ENTRY_OVERHEAD: usize = 512;
+const MOST_WRITES_QUEUED: usize = 4096;
+const MOST_WRITES_AT_ONCE: usize = 128;
+const MOST_BYTES_AT_ONCE: usize = 1024 * 1024;
 const FORMAT: u8 = 1;
 
 /// One answer an upstream gave, kept as it came: status, content type and body bytes.
@@ -87,15 +98,21 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Kept past its fresh time to stand in for a failure, unless it is a 404: its stale time is its fresh time.
     pub fn new(answer: Answer, now_ms: u64, fresh_ms: u64) -> Self {
         let fresh_until_ms = now_ms + fresh_ms;
+        let stale_ms = if answer.status == StatusCode::NOT_FOUND {
+            0
+        } else {
+            STALE_FOR_MS
+        };
         Self {
             answer,
             row: None,
             owner: None,
             stored_at_ms: now_ms,
             fresh_until_ms,
-            stale_until_ms: fresh_until_ms + u64::try_from(STALE_FOR.as_millis()).unwrap_or(0),
+            stale_until_ms: fresh_until_ms + stale_ms,
         }
     }
 
@@ -108,6 +125,10 @@ impl Entry {
         self.stale_until_ms > now_ms
     }
 
+    fn lifetime_ms(&self) -> u64 {
+        self.stale_until_ms.saturating_sub(self.stored_at_ms)
+    }
+
     /// Whether a per-id entry can go into a joined answer: it has its row, or it is a kept 404.
     pub fn fits_a_batch(&self) -> bool {
         self.answer.status == StatusCode::NOT_FOUND || self.row.is_some()
@@ -118,7 +139,7 @@ impl Entry {
 pub struct AnswerCache {
     entries: Cache<String, Kept>,
     loading: Mutex<HashMap<String, Waiting>>,
-    redis: Option<Arc<RedisStore>>,
+    redis: Option<Shared>,
     #[cfg(test)]
     joined: std::sync::atomic::AtomicUsize,
 }
@@ -197,6 +218,84 @@ impl Kept {
     }
 }
 
+struct Shared {
+    store: Arc<RedisStore>,
+    writer: Writer,
+}
+
+struct Write {
+    key: String,
+    entry: Arc<Entry>,
+}
+
+struct Writer {
+    queue: mpsc::Sender<Write>,
+    full: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn start(store: Arc<RedisStore>) -> Self {
+        let (queue, writes) = mpsc::channel(MOST_WRITES_QUEUED);
+        let full = Arc::new(AtomicBool::new(false));
+        tokio::spawn(write_behind(store, writes, full.clone()));
+        Self { queue, full }
+    }
+
+    fn write(&self, key: String, entry: Arc<Entry>) {
+        if self.queue.try_send(Write { key, entry }).is_err()
+            && !self.full.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                limit = MOST_WRITES_QUEUED,
+                "too many cache entries wait to be written to Redis, new ones stay in memory only until it catches up"
+            );
+        }
+    }
+}
+
+async fn write_behind(
+    store: Arc<RedisStore>,
+    mut writes: mpsc::Receiver<Write>,
+    full: Arc<AtomicBool>,
+) {
+    let mut next = Vec::with_capacity(MOST_WRITES_AT_ONCE);
+    while writes.recv_many(&mut next, MOST_WRITES_AT_ONCE).await > 0 {
+        let (mut pipeline, mut bytes) = (redis::pipe(), 0);
+        for write in next.drain(..) {
+            let stored = encode(&write.entry);
+            bytes += stored.len();
+            pipeline
+                .cmd("SET")
+                .arg(write.key)
+                .arg(stored)
+                .arg("PX")
+                .arg(write.entry.lifetime_ms())
+                .ignore();
+            if bytes >= MOST_BYTES_AT_ONCE {
+                send(&store, std::mem::take(&mut pipeline)).await;
+                bytes = 0;
+            }
+        }
+        if bytes > 0 {
+            send(&store, pipeline).await;
+        }
+        if writes.is_empty() {
+            full.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn send(store: &RedisStore, pipeline: redis::Pipeline) {
+    store
+        .run(|mut connection| async move { pipeline.query_async::<()>(&mut connection).await })
+        .await;
+}
+
+fn weight(key: &str, kept: &Kept) -> u32 {
+    let bytes = ENTRY_OVERHEAD + key.len() + kept.entry.answer.body.len();
+    u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
 struct KeepUntilStale;
 
 impl Expiry<String, Kept> for KeepUntilStale {
@@ -228,17 +327,19 @@ impl Default for AnswerCache {
 }
 
 impl AnswerCache {
+    /// With `redis` it needs a Tokio runtime, for the task that writes the entries to Redis.
     pub fn new(redis: Option<Arc<RedisStore>>) -> Self {
         Self {
             entries: Cache::builder()
                 .max_capacity(MAX_BYTES)
-                .weigher(|key: &String, kept: &Kept| {
-                    u32::try_from(key.len() + kept.entry.answer.body.len()).unwrap_or(u32::MAX)
-                })
+                .weigher(|key: &String, kept: &Kept| weight(key, kept))
                 .expire_after(KeepUntilStale)
                 .build(),
             loading: Mutex::default(),
-            redis,
+            redis: redis.map(|store| Shared {
+                writer: Writer::start(store.clone()),
+                store,
+            }),
             #[cfg(test)]
             joined: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -260,7 +361,7 @@ impl AnswerCache {
     /// The entries of `keys` in their order, asking Redis once for the keys memory has no entry for.
     pub async fn lookup_many(&self, keys: &[String], now_ms: u64) -> Vec<Option<Arc<Entry>>> {
         let mut entries: Vec<Option<Arc<Entry>>> = keys.iter().map(|key| self.get(key)).collect();
-        let Some(redis) = &self.redis else {
+        let Some(Shared { store, .. }) = &self.redis else {
             return entries;
         };
         let missing: Vec<usize> = (0..keys.len())
@@ -271,9 +372,9 @@ impl AnswerCache {
         }
         let stored_keys: Vec<String> = missing
             .iter()
-            .map(|index| redis.key(&stored_key(&keys[*index])))
+            .map(|index| store.key(&stored_key(&keys[*index])))
             .collect();
-        let Some(stored) = redis
+        let Some(stored) = store
             .run(|mut connection| async move {
                 redis::cmd("MGET")
                     .arg(&stored_keys)
@@ -296,45 +397,38 @@ impl AnswerCache {
                 continue;
             };
             if entry.can_stand_in(now_ms) {
-                let entry = Arc::new(entry);
-                self.entries.insert(
-                    keys[index].clone(),
-                    Kept::until_stale(entry.clone(), now_ms),
-                );
-                entries[index] = Some(entry);
+                entries[index] = Some(self.restore(&keys[index], Arc::new(entry), now_ms));
             }
         }
         entries
     }
 
-    /// Keeps `entry` in memory, and writes it to Redis in the background until its stale time.
-    pub fn insert(&self, key: &str, entry: Arc<Entry>) {
-        self.entries.insert(
-            key.to_owned(),
-            Kept::until_stale(entry.clone(), entry.stored_at_ms),
-        );
-        let Some(redis) = self.redis.clone() else {
-            return;
-        };
-        let lifetime_ms = entry.stale_until_ms.saturating_sub(entry.stored_at_ms);
-        if lifetime_ms == 0 {
-            return;
+    fn restore(&self, key: &str, entry: Arc<Entry>, now_ms: u64) -> Arc<Entry> {
+        let restored = Kept::until_stale(entry, now_ms);
+        let kept = self
+            .entries
+            .entry_by_ref(key)
+            .and_compute_with(|kept| match kept {
+                Some(_) => Op::Nop,
+                None => Op::Put(restored.clone()),
+            });
+        match kept {
+            CompResult::Unchanged(kept) => kept.into_value().entry,
+            _ => restored.entry,
         }
-        let stored_key = redis.key(&stored_key(key));
-        tokio::spawn(async move {
-            let bytes = encode(&entry);
-            redis
-                .run(|mut connection| async move {
-                    redis::cmd("SET")
-                        .arg(stored_key)
-                        .arg(bytes)
-                        .arg("PX")
-                        .arg(lifetime_ms)
-                        .query_async::<()>(&mut connection)
-                        .await
-                })
-                .await;
-        });
+    }
+
+    /// Keeps `entry` in memory, and writes it to Redis in the background until its stale time. It takes the key's
+    /// entry lock, which `Cache::insert` does not, so a `restore` of the key never overwrites it.
+    pub fn insert(&self, key: &str, entry: Arc<Entry>) {
+        self.entries
+            .entry_by_ref(key)
+            .and_upsert_with(|_| Kept::until_stale(entry.clone(), entry.stored_at_ms));
+        if let Some(Shared { store, writer }) = &self.redis
+            && entry.lifetime_ms() > 0
+        {
+            writer.write(store.key(&stored_key(key)), entry);
+        }
     }
 
     /// Joins the running load of `key`, or registers a new one whose holder must call `finish`.
@@ -496,7 +590,10 @@ fn decode(bytes: Vec<u8>) -> Option<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestRedis;
+    use crate::{
+        clock::SystemClock,
+        test_support::{TestRedis, until},
+    };
 
     fn entry(body: &'static str) -> Arc<Entry> {
         Arc::new(Entry::new(
@@ -643,6 +740,97 @@ mod tests {
         assert_eq!(with_row(5, 4), None);
     }
 
+    async fn until_written(store: &Arc<RedisStore>, key: &str) {
+        let key = store.key(&stored_key(key));
+        for _ in 0..500 {
+            let key = key.clone();
+            let written = store
+                .run(|mut connection| async move {
+                    redis::cmd("EXISTS")
+                        .arg(key)
+                        .query_async::<bool>(&mut connection)
+                        .await
+                })
+                .await;
+            if written == Some(true) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("waited 5 s for {key} in Redis");
+    }
+
+    #[test]
+    fn an_entry_from_redis_fills_an_empty_slot_only() {
+        let cache = AnswerCache::default();
+        let restored = cache.restore("mod:1", entry("old"), 0);
+        assert_eq!(restored.answer.body, "old");
+        assert_eq!(cache.get("mod:1").unwrap().answer.body, "old");
+
+        cache.insert("mod:1", entry("new"));
+        let restored = cache.restore("mod:1", entry("old"), 0);
+        assert_eq!(restored.answer.body, "new");
+        assert_eq!(cache.get("mod:1").unwrap().answer.body, "new");
+    }
+
+    #[tokio::test]
+    async fn entries_past_a_full_queue_stay_in_memory() {
+        let store = RedisStore::open("redis://127.0.0.1:1", "test", Arc::new(SystemClock)).unwrap();
+        let cache = AnswerCache::new(Some(Arc::new(store)));
+        let full = cache.redis.as_ref().unwrap().writer.full.clone();
+        let keys: Vec<String> = (0..=MOST_WRITES_QUEUED)
+            .map(|id| format!("mod:{id}"))
+            .collect();
+        for key in &keys {
+            assert!(!full.load(Ordering::Relaxed));
+            cache.insert(key, entry("one"));
+        }
+        assert!(full.load(Ordering::Relaxed));
+        assert!(keys.iter().all(|key| cache.get(key).is_some()));
+        until("the queue to empty", || !full.load(Ordering::Relaxed)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CONTENT_GATEWAY_TEST_REDIS_URL"]
+    async fn the_last_of_many_writes_of_a_key_is_the_one_in_redis() {
+        let redis = TestRedis::required();
+        let cache = AnswerCache::new(Some(redis.open()));
+        let keys: Vec<String> = (0..1_000).map(|id| format!("mod:{id}")).collect();
+        for key in &keys {
+            cache.insert(key, entry("first"));
+            cache.insert(key, entry("second"));
+            cache.insert(key, entry("last"));
+        }
+        cache.insert("written", entry("all"));
+
+        let store = redis.open();
+        until_written(&store, "written").await;
+        let found = AnswerCache::new(Some(store)).lookup_many(&keys, 0).await;
+        assert!(
+            found
+                .iter()
+                .all(|entry| entry.as_ref().unwrap().answer.body == "last")
+        );
+        redis.forget().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CONTENT_GATEWAY_TEST_REDIS_URL"]
+    async fn an_entry_larger_than_one_pipeline_takes_is_written() {
+        let redis = TestRedis::required();
+        let cache = AnswerCache::new(Some(redis.open()));
+        let answer = Answer::json(vec![b'x'; MOST_BYTES_AT_ONCE + 1]);
+        let large = Arc::new(Entry::new(answer, 0, 1_000));
+        cache.insert("large", large.clone());
+        cache.insert("last", entry("last"));
+
+        let store = redis.open();
+        until_written(&store, "last").await;
+        let found = AnswerCache::new(Some(store)).lookup("large", 0).await;
+        assert_eq!(found, Some(large));
+        redis.forget().await;
+    }
+
     #[tokio::test]
     #[ignore = "needs CONTENT_GATEWAY_TEST_REDIS_URL"]
     async fn entries_survive_in_redis_for_a_new_cache() {
@@ -652,22 +840,7 @@ mod tests {
         kept.insert("mod:2", entry("two"));
 
         let store = redis.open();
-        let stored = vec![store.key("cache:mod:1"), store.key("cache:mod:2")];
-        for _ in 0..100 {
-            let keys = stored.clone();
-            let written = store
-                .run(|mut connection| async move {
-                    redis::cmd("EXISTS")
-                        .arg(keys)
-                        .query_async::<u32>(&mut connection)
-                        .await
-                })
-                .await;
-            if written == Some(2) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until_written(&store, "mod:2").await;
 
         let after_restart = AnswerCache::new(Some(store.clone()));
         let found = after_restart
@@ -676,7 +849,7 @@ mod tests {
                 0,
             )
             .await;
-        let past_stale = 1_000 + u64::try_from(STALE_FOR.as_millis()).unwrap();
+        let past_stale = 1_000 + STALE_FOR_MS;
         assert_eq!(
             AnswerCache::new(Some(store.clone()))
                 .lookup("mod:1", past_stale)
@@ -693,6 +866,25 @@ mod tests {
         );
         assert!(after_restart.get("mod:1").is_some());
         redis.forget().await;
+    }
+
+    #[test]
+    fn an_entry_weighs_its_overhead_its_key_and_its_body() {
+        let weighed = |entry: Arc<Entry>| weight("mod:1", &Kept::until_stale(entry, 0));
+        let overhead = u32::try_from(ENTRY_OVERHEAD).unwrap();
+        let not_found = Arc::new(Entry::new(Answer::not_found(), 0, 1_000));
+        assert_eq!(weighed(not_found), overhead + 5);
+        assert_eq!(weighed(entry("one")), overhead + 5 + 3);
+    }
+
+    #[test]
+    fn a_404_stands_in_for_nothing_once_it_is_no_longer_fresh() {
+        let not_found = Entry::new(Answer::not_found(), 0, 1_000);
+        assert!(not_found.can_stand_in(999));
+        assert!(!not_found.can_stand_in(1_000));
+        let found = entry("one");
+        assert!(found.can_stand_in(1_000 + STALE_FOR_MS - 1));
+        assert!(!found.can_stand_in(1_000 + STALE_FOR_MS));
     }
 
     #[tokio::test]

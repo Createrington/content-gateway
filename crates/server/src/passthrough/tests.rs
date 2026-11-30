@@ -263,6 +263,23 @@ async fn a_stale_answer_is_served_when_curseforge_fails() {
 }
 
 #[tokio::test]
+async fn a_404_is_not_served_stale_when_curseforge_fails() {
+    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+        0 => reply(404, ""),
+        _ => reply(503, "down"),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let found = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    assert_eq!(found.status, StatusCode::NOT_FOUND);
+
+    gateway.clock.advance(DAY_MS);
+    let failed = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.body, "down");
+}
+
+#[tokio::test]
 async fn a_stale_answer_is_served_when_the_budget_refuses() {
     let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
     let gateway = gateway_with(
@@ -413,4 +430,46 @@ async fn an_answer_larger_than_the_gateway_keeps_is_a_502_and_not_kept() {
         assert_eq!(got.json()["code"], "UPSTREAM_TOO_LARGE");
     }
     assert_eq!(mock.calls(), 2);
+}
+
+async fn redirecting_to(elsewhere: &Mock) -> Mock {
+    let location: &'static str = format!("{}/elsewhere", elsewhere.base).leak();
+    Mock::start(Duration::ZERO, move |_, _| Reply {
+        status: 302,
+        headers: vec![("content-type", "text/plain"), ("location", location)],
+        body: "moved".to_owned(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_redirect_is_passed_back_and_the_key_stays_with_curseforge() {
+    let elsewhere = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":[]}"#)).await;
+    let mock = redirecting_to(&elsewhere).await;
+    let gateway = gateway(&mock);
+
+    let kept_route = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    let uncached_route = get(&gateway.router, "/v1/curseforge/games/432").await;
+    let batch = post_json(&gateway.router, "/v1/curseforge/mods", r#"{"modIds":[1]}"#).await;
+    let modrinth = get(&gateway.router, "/v1/modrinth/project/sodium").await;
+    for got in [kept_route, uncached_route, batch, modrinth] {
+        assert_eq!(got.status, StatusCode::FOUND);
+        assert_eq!(got.header("content-type"), Some("text/plain"));
+        assert_eq!(got.header("x-cache"), Some("miss"));
+        assert_eq!(got.body, "moved");
+    }
+    assert_eq!(mock.calls(), 4);
+    assert_eq!(elsewhere.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_version_list_that_redirects_is_not_followed() {
+    let elsewhere = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = redirecting_to(&elsewhere).await;
+    let gateway = gateway(&mock);
+
+    let got = get(&gateway.router, "/v1/minecraft/versions").await;
+    assert_eq!(got.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(got.json()["code"], "UPSTREAM_UNREADABLE");
+    assert_eq!((mock.calls(), elsewhere.calls()), (1, 0));
 }

@@ -1,8 +1,19 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "helpers:pinGitHubActionDigestsToSemver"],
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "docker:pinDigests"
+  ],
+  "semanticCommits": "enabled",
+  "semanticCommitScope": null,
   "baseBranchPatterns": ["dev"],
-  "enabledManagers": ["github-actions", "docker-compose", "custom.regex"],
+  "enabledManagers": [
+    "github-actions",
+    "docker-compose",
+    "dockerfile",
+    "custom.regex"
+  ],
   "packageRules": [
     {
       "description": "A Docker action that runs the image tagged with the ref it is called by, so it stays on its release tag",
@@ -15,6 +26,17 @@
       "matchDatasources": ["docker"],
       "matchPackageNames": ["redis"],
       "groupName": "redis image"
+    },
+    {
+      "description": "The Dockerfile's Rust image and rust-toolchain.toml move together, check:repo wants them equal",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["rust"],
+      "groupName": "rust toolchain"
+    },
+    {
+      "description": "A toolchain channel has no digest",
+      "matchFileNames": ["rust-toolchain.toml"],
+      "pinDigests": false
     }
   ],
   "customManagers": [
@@ -25,6 +47,32 @@
       "matchStrings": [
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\s+default: \"(?<currentValue>[^\"]+)\""
       ]
+    },
+    {
+      "customType": "regex",
+      "description": "The Rust toolchain, read from the Rust image's tags so it moves with the Dockerfile",
+      "managerFilePatterns": ["/^rust-toolchain\\.toml$/"],
+      "matchStrings": ["channel = \"(?<currentValue>[^\"]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Images named in the deploy scripts",
+      "managerFilePatterns": ["/^\\.gitea/scripts/.+\\.sh$/"],
+      "matchStrings": [
+        "image=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The pnpm version of package.json, with the npm manager off",
+      "managerFilePatterns": ["/^package\\.json$/"],
+      "matchStrings": [
+        "\"packageManager\": \"(?<depName>pnpm)@(?<currentValue>[^\"+]+)\""
+      ],
+      "datasourceTemplate": "npm"
     }
   ]
 }

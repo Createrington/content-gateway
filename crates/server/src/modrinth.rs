@@ -118,7 +118,7 @@ impl PerId for VersionFiles {
             versions
                 .into_iter()
                 .map(|(hash, version)| {
-                    let version = answer.body.slice_ref(version.get().as_bytes());
+                    let version = Bytes::copy_from_slice(version.get().as_bytes());
                     let mut entry = Entry::new(Answer::json(version.clone()), now_ms, FOUND_MS);
                     entry.row = Some(version);
                     (hash.to_ascii_lowercase(), entry)
