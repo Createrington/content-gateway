@@ -16,7 +16,7 @@ use crate::{
     cache::{Answer, CacheStatus, Entry, LoadFailure, Outcome},
     curseforge::{self, Share},
     error::ApiError,
-    load::{self, PerId},
+    load::{self, How, PerId},
     modrinth,
     upstream::Source,
 };
@@ -189,6 +189,7 @@ async fn uncached(
     }
 }
 
+#[derive(Clone)]
 struct Get {
     state: Arc<AppState>,
     source: Source,
@@ -206,6 +207,10 @@ fn whole(entry: &Arc<Entry>) -> Option<Arc<Entry>> {
 
 impl Get {
     async fn answer(self, forced: bool) -> Response {
+        let how = How {
+            forced,
+            deadline: None,
+        };
         let (state, source, pool) = (self.state.clone(), self.source, self.pool.clone());
         let budget = state.budget_of(source);
         if !forced && let Some(Share::File { project, file }) = self.share {
@@ -220,7 +225,8 @@ impl Get {
                 return respond(&entry.answer, CacheStatus::Hit);
             }
         }
-        match load::one(&state, self.key.clone(), forced, whole, self.fetch()).await {
+        let key = self.key.clone();
+        match load::one(&state, key, how, whole, || self.fetch()).await {
             Ok(given) => {
                 let given = given.counted(budget, &pool);
                 respond(&given.value.answer, given.cache)

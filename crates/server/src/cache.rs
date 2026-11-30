@@ -448,6 +448,17 @@ impl AnswerCache {
         (waiting, Some(finisher))
     }
 
+    /// How many of `keys` no load is running for.
+    pub fn not_loading(&self, keys: impl Iterator<Item = String>) -> usize {
+        let loading = self.loading();
+        keys.filter(|key| {
+            loading
+                .get(key)
+                .is_none_or(|waiting| waiting.has_changed().is_err())
+        })
+        .count()
+    }
+
     /// Ends the load of `key` with `outcome`: later requests start a new load, and every waiting one gets `outcome`.
     pub fn finish(&self, key: &str, finisher: Finisher, outcome: Outcome) {
         let mut loading = self.loading();

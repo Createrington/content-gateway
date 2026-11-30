@@ -15,7 +15,7 @@ use crate::{
     cache::{Answer, Entry, LoadFailure, Outcome},
     clock::HOUR_MS,
     error::ApiError,
-    load,
+    load::{self, How},
     upstream::{self, UpstreamFailure},
 };
 
@@ -156,7 +156,7 @@ async fn document<T: DeserializeOwned + 'static>(
 ) -> Result<T, ListFailure> {
     let fetch = {
         let (state, key, url) = (state.clone(), key.to_owned(), url.to_owned());
-        async move {
+        move || async move {
             let body = match state.meta.get(&url, origin).await {
                 Ok(body) => body,
                 Err(failure) => return Outcome::called(Err(LoadFailure::Upstream(failure))),
@@ -174,7 +174,7 @@ async fn document<T: DeserializeOwned + 'static>(
             Outcome::called(Ok(entry))
         }
     };
-    match load::one(state, key.to_owned(), false, read::<T>, fetch).await {
+    match load::one(state, key.to_owned(), How::default(), read::<T>, fetch).await {
         Ok(given) => Ok(given.value),
         Err(LoadFailure::Upstream(failure)) => Err(ListFailure::Upstream { origin, failure }),
         Err(LoadFailure::Lost) => Err(ListFailure::Lost),
