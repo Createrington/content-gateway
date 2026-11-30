@@ -369,7 +369,10 @@ export interface components {
     Loader: "neoforge" | "forge" | "fabric";
     /** @description One build of a loader. */
     LoaderVersion: {
-      /** @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports. */
+      /**
+       * @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,
+       *     and for a NeoForge build whose own version does not name one.
+       */
       minecraft?: string | null;
       /** @description True for the build its maintainers recommend for the Minecraft version, where they say. */
       recommended: boolean;

@@ -1575,7 +1575,7 @@
               "string",
               "null"
             ],
-            "description": "The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports."
+            "description": "The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,\nand for a NeoForge build whose own version does not name one."
           },
           "recommended": {
             "type": "boolean",
