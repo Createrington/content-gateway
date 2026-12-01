@@ -2,3 +2,7 @@ packages:
   - "packages/*"
 allowBuilds:
   "@infisical/cli": true
+auditConfig:
+  ignoreGhsas:
+    # tar, sync stream extraction only: @infisical/cli extracts with the async API and breaks on the fixed tar 8
+    - GHSA-25mm-r35j-6hgm
