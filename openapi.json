@@ -20,7 +20,7 @@
         "tags": [
           "gateway"
         ],
-        "summary": "Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days.",
+        "summary": "Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. A consumer\nmarked as owner sees every consumer's pools; any other sees only its own, while the minute's totals cover all.",
         "operationId": "readout",
         "parameters": [
           {
@@ -1709,6 +1709,15 @@
           "consumer": {
             "type": "string"
           },
+          "limitPerMinute": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make\nall of them.",
+            "minimum": 0
+          },
           "pool": {
             "type": "string"
           },
@@ -1879,7 +1888,7 @@
             "items": {
               "$ref": "#/components/schemas/DaySnapshot"
             },
-            "description": "The UTC days asked for, today first; a day without a single count is left out."
+            "description": "The UTC days asked for, today first, with the same pools as `pools`; a day without a single count is left out."
           },
           "heldUntil": {
             "type": [
@@ -1900,7 +1909,7 @@
             "items": {
               "$ref": "#/components/schemas/PoolSnapshot"
             },
-            "description": "Every pool of every consumer, this minute."
+            "description": "Every pool of every consumer this minute, or only the caller's own when it is not an owner."
           },
           "resetsAt": {
             "type": "string",

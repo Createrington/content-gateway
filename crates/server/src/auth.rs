@@ -12,10 +12,12 @@ use crate::{app::AppState, config::Consumer, error::ApiError};
 
 const POOL_HEADER: &str = "x-budget-pool";
 
+/// The consumer a request's token belongs to.
 #[derive(Debug, Clone)]
-struct Caller {
-    consumer: Arc<str>,
+pub struct Caller {
+    pub consumer: Arc<str>,
     pools: Arc<[Arc<str>]>,
+    pub owner: bool,
 }
 
 impl From<&Consumer> for Caller {
@@ -25,9 +27,22 @@ impl From<&Consumer> for Caller {
             pools: consumer
                 .pools
                 .iter()
-                .map(|pool| Arc::from(pool.as_str()))
+                .map(|pool| Arc::from(pool.name.as_str()))
                 .collect(),
+            owner: consumer.owner,
         }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or_else(ApiError::unauthorized)
     }
 }
 
@@ -62,12 +77,8 @@ pub async fn authenticate(
 impl<S: Send + Sync> FromRequestParts<S> for Pool {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let caller = parts
-            .extensions
-            .get::<Caller>()
-            .cloned()
-            .ok_or_else(ApiError::unauthorized)?;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let caller = Caller::from_request_parts(parts, state).await?;
         let named = parts.headers.get(POOL_HEADER);
         let pool = match named {
             None => match caller.pools.as_ref() {

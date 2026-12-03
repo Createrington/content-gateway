@@ -82,7 +82,7 @@ struct Calls<'a> {
 impl Calls<'_> {
     async fn too_large(&self, keys: usize) -> Option<Refusal> {
         let calls = calls_for(keys, self.per_call);
-        if self.budget.fits_a_minute(calls) {
+        if self.budget.fits_a_minute(self.pool, calls) {
             return None;
         }
         self.budget.admit(self.pool, calls).await.err()
@@ -104,7 +104,9 @@ pub struct How {
 pub fn is_another_request_s_refusal(failure: &LoadFailure) -> bool {
     matches!(
         failure,
-        LoadFailure::Refused(Refusal::Spent { .. } | Refusal::TooLarge { .. })
+        LoadFailure::Refused(
+            Refusal::Spent { .. } | Refusal::ShareSpent { .. } | Refusal::TooLarge { .. }
+        )
     )
 }
 

@@ -703,3 +703,47 @@ async fn a_cdn_answer_without_a_size_asks_for_a_retry_and_is_not_kept() {
         assert!(!requests[0].contains("accept-encoding"));
     }
 }
+
+#[tokio::test]
+async fn concurrent_resolves_share_one_limit_on_cdn_checks() {
+    let (mock, gate) = Mock::held_when(
+        |seen| seen.method == "HEAD",
+        |_, seen| match seen.uri.as_str() {
+            "/v1/mods/files" => {
+                let asked: Value = serde_json::from_str(&seen.body).unwrap();
+                let files: Vec<Value> = asked["fileIds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| {
+                        let id = id.as_u64().unwrap();
+                        file(id, &format!("{id}.jar"), 30, &format!("{id:040x}"), None)
+                    })
+                    .collect();
+                reply(200, files_answer(&files))
+            }
+            "/v2/version_files" => reply(200, "{}"),
+            _ => cdn_reply(200, "30"),
+        },
+    )
+    .await;
+    let gateway = gateway(&mock);
+    let checks = async {
+        until("the first checks", || heads(&mock) == CDN_AT_ONCE).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(heads(&mock), CDN_AT_ONCE);
+        gate.open();
+    };
+    let (first, second, ()) = tokio::join!(
+        resolve(&gateway, r#"{"fileIds":[1001,1002,1003,1004,1005,1006]}"#),
+        resolve(&gateway, r#"{"fileIds":[2001,2002,2003,2004,2005,2006]}"#),
+        checks,
+    );
+    for got in [first, second] {
+        assert_eq!(got.status, StatusCode::OK);
+        for file in got.json()["files"].as_array().unwrap() {
+            assert_eq!(file["source"], "curseforge-cdn", "{file}");
+        }
+    }
+    assert_eq!(heads(&mock), 12);
+}

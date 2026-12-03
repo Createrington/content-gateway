@@ -237,7 +237,11 @@ fn a_single_token_is_one_consumer_with_one_pool() {
         vec![Consumer {
             name: DEFAULT_CONSUMER.to_owned(),
             token: Token::new(TOKEN),
-            pools: vec![DEFAULT_POOL.to_owned()],
+            pools: vec![PoolConfig {
+                name: DEFAULT_POOL.to_owned(),
+                share: None,
+            }],
+            owner: true,
         }]
     );
 }
@@ -251,8 +255,57 @@ fn reads_consumers_with_their_pools() {
     let config = consumers_from(&json).unwrap();
     assert_eq!(config.consumers.len(), 2);
     assert_eq!(config.consumers[0].name, "app-prod");
-    assert_eq!(config.consumers[0].pools, ["launcher", "app"]);
+    let pools: Vec<&str> = config.consumers[0]
+        .pools
+        .iter()
+        .map(|pool| pool.name.as_str())
+        .collect();
+    assert_eq!(pools, ["launcher", "app"]);
     assert_eq!(config.consumers[1].token, Token::new(OTHER_TOKEN));
+    assert!(config.consumers.iter().all(|consumer| !consumer.owner));
+}
+
+#[test]
+fn reads_an_owner_and_pools_with_a_share() {
+    let json = format!(
+        r#"[{{"name":"app","token":"{TOKEN}","owner":true,
+              "pools":["launcher",{{"name":"jobs","share":25}},{{"name":"app"}}]}}]"#
+    );
+    let config = consumers_from(&json).unwrap();
+    let consumer = &config.consumers[0];
+    assert!(consumer.owner);
+    let pools: Vec<(&str, Option<u32>)> = consumer
+        .pools
+        .iter()
+        .map(|pool| (pool.name.as_str(), pool.share))
+        .collect();
+    assert_eq!(
+        pools,
+        [("launcher", None), ("jobs", Some(25)), ("app", None)]
+    );
+}
+
+#[test]
+fn a_share_outside_one_to_a_hundred_percent_is_refused() {
+    for share in [0, 101] {
+        let json = format!(
+            r#"[{{"name":"app","token":"{TOKEN}","pools":[{{"name":"jobs","share":{share}}}]}}]"#
+        );
+        assert_eq!(
+            consumers_from(&json),
+            Err(ConfigError::PoolShare {
+                consumer: "app".to_owned(),
+                pool: "jobs".to_owned(),
+                share,
+            })
+        );
+    }
+    let json =
+        format!(r#"[{{"name":"app","token":"{TOKEN}","pools":[{{"name":"jobs","cap":5}}]}}]"#);
+    assert!(matches!(
+        consumers_from(&json),
+        Err(ConfigError::ConsumersJson { .. })
+    ));
 }
 
 #[test]

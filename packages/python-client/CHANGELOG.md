@@ -1,6 +1,8 @@
 # content-gateway-client
 
-## 0.3.1
+## 0.4.0
+
+`budget()` gives each pool's `limitPerMinute`, its share of the minute, or `None` when the pool may spend all of it. A consumer that is not an owner gets only its own pools.
 
 The timeout's documentation names the gateway's real limits: 12 s in all for its version routes, 10 s for CurseForge and Modrinth, 40 s for `resolve`.
 

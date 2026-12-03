@@ -10,7 +10,7 @@ use utoipa::{IntoParams, ToSchema};
 use super::{Budget, DayCounts, MinuteCounts, redis::parse_day_field, timestamp, utc_date};
 use crate::{
     app::AppState,
-    auth::Pool,
+    auth::{Caller, Pool},
     clock::{DAY_MS, MINUTE_MS},
     error::ApiError,
 };
@@ -74,9 +74,9 @@ pub struct UpstreamBudget {
     #[serde(skip)]
     #[schema(ignore)]
     pub(super) source: CountSource,
-    /// Every pool of every consumer, this minute.
+    /// Every pool of every consumer this minute, or only the caller's own when it is not an owner.
     pub pools: Vec<PoolSnapshot>,
-    /// The UTC days asked for, today first; a day without a single count is left out.
+    /// The UTC days asked for, today first, with the same pools as `pools`; a day without a single count is left out.
     pub days: Vec<DaySnapshot>,
 }
 
@@ -92,6 +92,7 @@ pub struct HistoryQuery {
 
 /// One pool's calls this minute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct PoolSnapshot {
     pub consumer: String,
     pub pool: String,
@@ -99,6 +100,9 @@ pub struct PoolSnapshot {
     pub used: u32,
     /// Calls refused this minute.
     pub withheld: u32,
+    /// The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make
+    /// all of them.
+    pub limit_per_minute: Option<u32>,
 }
 
 /// One UTC day's counts for every pool.
@@ -163,6 +167,7 @@ impl Budget {
                 let counted = state.pools.get(pool).copied().unwrap_or_default();
                 pool_snapshot(
                     pool,
+                    self.pool_limit(pool),
                     MinuteCounts {
                         used: counted.used.max(stored_count(&format!("used:{pool}"))),
                         withheld: counted
@@ -228,7 +233,8 @@ impl Budget {
     }
 }
 
-/// Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days.
+/// Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. A consumer
+/// marked as owner sees every consumer's pools; any other sees only its own, while the minute's totals cover all.
 #[utoipa::path(
     get,
     path = "/v1/budget",
@@ -243,14 +249,20 @@ impl Budget {
 )]
 pub async fn readout(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
     query: Result<Query<HistoryQuery>, QueryRejection>,
 ) -> Result<Json<BudgetSnapshot>, ApiError> {
     let days = match query {
         Ok(Query(HistoryQuery { days: Some(0) })) | Err(_) => return Err(ApiError::invalid_days()),
         Ok(Query(HistoryQuery { days })) => days.unwrap_or(DEFAULT_SNAPSHOT_DAYS),
     };
-    let curseforge = state.curseforge_budget.history(days).await;
-    let modrinth = state.modrinth_budget.history(days).await;
+    let mut curseforge = state.curseforge_budget.history(days).await;
+    let mut modrinth = state.modrinth_budget.history(days).await;
+    if !caller.owner {
+        for budget in [&mut curseforge, &mut modrinth] {
+            budget.keep_only(&caller.consumer);
+        }
+    }
     Ok(Json(BudgetSnapshot {
         history_days: curseforge.history_days,
         source: curseforge.source.and(modrinth.source),
@@ -269,12 +281,23 @@ fn whole_days<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>,
     Ok(Some(text.parse().unwrap_or(u32::MAX)))
 }
 
-fn pool_snapshot(pool: &Pool, counts: MinuteCounts) -> PoolSnapshot {
+impl UpstreamBudget {
+    fn keep_only(&mut self, consumer: &str) {
+        self.pools.retain(|pool| pool.consumer == consumer);
+        for day in &mut self.days {
+            day.pools.retain(|pool| pool.consumer == consumer);
+        }
+        self.days.retain(|day| !day.pools.is_empty());
+    }
+}
+
+fn pool_snapshot(pool: &Pool, limit_per_minute: Option<u32>, counts: MinuteCounts) -> PoolSnapshot {
     PoolSnapshot {
         consumer: pool.consumer.to_string(),
         pool: pool.name.to_string(),
         used: counts.used,
         withheld: counts.withheld,
+        limit_per_minute,
     }
 }
 

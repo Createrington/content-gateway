@@ -58,17 +58,26 @@ impl AppState {
         clock: Arc<dyn Clock>,
         redis: Option<Arc<RedisStore>>,
     ) -> reqwest::Result<Self> {
-        let pools: Vec<Pool> = config
+        let configured: Vec<(Pool, Option<u32>)> = config
             .consumers
             .iter()
             .flat_map(|consumer| {
                 let name: Arc<str> = consumer.name.as_str().into();
-                consumer.pools.iter().map(move |pool| Pool {
-                    consumer: name.clone(),
-                    name: pool.as_str().into(),
+                consumer.pools.iter().map(move |pool| {
+                    let found = Pool {
+                        consumer: name.clone(),
+                        name: pool.name.as_str().into(),
+                    };
+                    (found, pool.share)
                 })
             })
             .collect();
+        let pools: Vec<Pool> = configured.iter().map(|(pool, _)| pool.clone()).collect();
+        let shares = || {
+            configured
+                .iter()
+                .filter_map(|(pool, share)| Some((pool.clone(), (*share)?)))
+        };
         Ok(Self {
             curseforge_budget: Budget::new(
                 Source::CurseForge,
@@ -77,7 +86,8 @@ impl AppState {
                 clock.clone(),
                 redis.clone(),
             )
-            .keeping_days(config.budget_history_days),
+            .keeping_days(config.budget_history_days)
+            .sharing(shares()),
             modrinth_budget: Budget::new(
                 Source::Modrinth,
                 config.modrinth_per_minute,
@@ -85,7 +95,8 @@ impl AppState {
                 clock.clone(),
                 redis.clone(),
             )
-            .keeping_days(config.budget_history_days),
+            .keeping_days(config.budget_history_days)
+            .sharing(shares()),
             curseforge: Upstream::new(
                 Source::CurseForge,
                 &addresses.curseforge_api,
@@ -267,6 +278,54 @@ mod tests {
             serde_json::from_str(include_str!("../../../openapi.json")).unwrap();
         assert_eq!(served, checked_in);
         assert_eq!(served["info"]["version"], openapi::API_VERSION);
+    }
+
+    #[tokio::test]
+    async fn the_budget_shows_an_owner_every_consumer_and_the_others_only_themselves() {
+        const SANDBOX_TOKEN: &str = "sandbox-token-0123456789abcdef012345";
+        let owner = crate::config::Consumer {
+            owner: true,
+            ..consumer("app", TOKEN, &["launcher"])
+        };
+        let state = test_state(vec![owner, consumer("sandbox", SANDBOX_TOKEN, &["jobs"])]);
+        for (consumer, pool) in [("app", "launcher"), ("sandbox", "jobs")] {
+            state.curseforge_budget.record_hit(&Pool {
+                consumer: consumer.into(),
+                name: pool.into(),
+            });
+        }
+        let router = router(state);
+        let consumers_seen = |token: &str| {
+            let request = Request::get("/v1/budget")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let body = call(&router, request).await.json();
+                let budget = &body["curseforge"];
+                let pools: Vec<Value> = budget["pools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|pool| pool["consumer"].clone())
+                    .collect();
+                let days: Vec<Value> = budget["days"][0]["pools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|pool| pool["consumer"].clone())
+                    .collect();
+                (pools, days)
+            }
+        };
+        let everyone = vec![Value::from("app"), Value::from("sandbox")];
+        assert_eq!(consumers_seen(TOKEN).await, (everyone.clone(), everyone));
+        let itself = vec![Value::from("sandbox")];
+        assert_eq!(
+            consumers_seen(SANDBOX_TOKEN).await,
+            (itself.clone(), itself)
+        );
     }
 
     #[tokio::test]

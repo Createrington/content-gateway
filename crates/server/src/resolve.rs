@@ -45,6 +45,7 @@ pub struct Cdn {
     client: reqwest::Client,
     base: String,
     wait: Duration,
+    at_once: Semaphore,
 }
 
 impl Cdn {
@@ -62,6 +63,7 @@ impl Cdn {
                 .build()?,
             base: base.into(),
             wait,
+            at_once: Semaphore::new(CDN_AT_ONCE),
         })
     }
 
@@ -541,7 +543,6 @@ async fn cdn_links(
         .collect();
     let now = state.clock.now_ms();
     let kept = state.cache.lookup_many(&keys, now).await;
-    let at_once = Arc::new(Semaphore::new(CDN_AT_ONCE));
     let mut waits = Vec::new();
     for ((file, key), kept) in candidates.into_iter().zip(keys).zip(kept) {
         if let Some(entry) = kept.filter(|entry| !forced && entry.is_fresh(now)) {
@@ -552,7 +553,7 @@ async fn cdn_links(
         let load_key = load_key(key.clone(), forced);
         let (waiting, finisher) = state.cache.join(&load_key);
         if let Some(finisher) = finisher {
-            let (state, at_once, checked) = (state.clone(), at_once.clone(), key.clone());
+            let (state, checked) = (state.clone(), key.clone());
             let check = async move {
                 let now = state.clock.now_ms();
                 let kept = state
@@ -562,7 +563,7 @@ async fn cdn_links(
                 let outcome = match kept {
                     Some(entry) => Outcome::not_called(Ok(entry)),
                     None => {
-                        let _slot = at_once.acquire().await;
+                        let _slot = state.cdn.at_once.acquire().await;
                         let verdict = head(&state, &file).await;
                         Outcome::called(match verdict.entry(state.clock.now_ms()) {
                             Some(entry) => {
