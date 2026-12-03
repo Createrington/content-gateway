@@ -256,7 +256,7 @@ export interface components {
     DayCounts: {
       /**
        * Format: int64
-       * @description Calls that reached the upstream.
+       * @description Calls sent to the upstream, answered or not.
        */
       calls: number;
       /**

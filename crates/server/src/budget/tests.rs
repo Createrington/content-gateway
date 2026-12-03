@@ -1,6 +1,6 @@
 use super::{
     readout::{CountSource, DayPoolSnapshot},
-    redis::admit_script,
+    redis::{Batch, admit_script},
     *,
 };
 use crate::{
@@ -679,6 +679,82 @@ async fn days_past_a_lowered_history_are_deleted_on_the_first_write() {
     redis.forget().await;
 }
 
+#[tokio::test]
+#[ignore = "needs CONTENT_GATEWAY_TEST_REDIS_URL"]
+async fn a_quiet_spell_longer_than_a_month_leaves_no_day_behind() {
+    let redis = TestRedis::required();
+    let clock = TestClock::at(NOV_3_2026_20H);
+    let store = redis.open();
+    let budget = Budget::new(
+        upstream::Source::CurseForge,
+        300,
+        pools(),
+        clock.clone(),
+        Some(store.clone()),
+    )
+    .keeping_days(14);
+    for _ in 0..2 {
+        budget.record(&pool("app", "app"), Some(200), None).await;
+        budget.write_days_at_exit().await;
+        clock.advance(DAY_MS);
+    }
+    assert_eq!(day_keys(&store).await.len(), 2);
+
+    clock.advance(60 * DAY_MS);
+    budget.write_days_at_exit().await;
+    assert_eq!(day_keys(&store).await, Vec::<String>::new());
+    redis.forget().await;
+}
+
+#[tokio::test]
+#[ignore = "needs CONTENT_GATEWAY_TEST_REDIS_URL"]
+async fn a_batch_whose_answer_was_lost_is_not_counted_twice() {
+    let redis = TestRedis::required();
+    let clock = TestClock::at(NOV_3_2026_20H);
+    let open = || {
+        Budget::new(
+            upstream::Source::CurseForge,
+            5,
+            pools(),
+            clock.clone(),
+            Some(redis.open()),
+        )
+    };
+    let budget = open();
+    budget.record(&pool("app", "app"), Some(200), None).await;
+    budget.write_days_at_exit().await;
+
+    let applied = DayCounts {
+        calls: 1,
+        ..DayCounts::default()
+    };
+    let today = utc_date(clock.now_ms());
+    {
+        let shared = budget.redis.as_ref().unwrap();
+        let mut flushes = shared.flushes.lock().await;
+        flushes.pending = Some(Batch {
+            number: 1,
+            counts: vec![(today.clone(), pool("app", "app"), applied)],
+        });
+        budget
+            .memory
+            .lock()
+            .unwrap()
+            .days
+            .entry(today)
+            .or_default()
+            .entry(pool("app", "app"))
+            .or_default()
+            .add_all(applied);
+    }
+    budget.record(&pool("app", "app"), Some(200), None).await;
+    budget.write_days_at_exit().await;
+
+    let snapshot = open().snapshot().await;
+    assert_eq!(snapshot.days[0].pools[0].counts.calls, 2);
+    redis.forget().await;
+}
+
 async fn day_keys(store: &RedisStore) -> Vec<String> {
     keys_matching(store, "budget:day:*").await
 }
@@ -729,8 +805,22 @@ async fn a_modrinth_budget_keeps_its_own_keys() {
     curseforge.write_days_at_exit().await;
     modrinth.write_days_at_exit().await;
     assert_eq!(day_keys(&store).await.len(), 1);
-    let named = keys_matching(&store, "budget:modrinth:*").await;
-    assert_eq!(named.len(), 3, "{named:?}");
+    let prefix = store.key("budget:modrinth:");
+    let named: Vec<String> = keys_matching(&store, "budget:modrinth:*")
+        .await
+        .into_iter()
+        .map(|key| key.trim_start_matches(&prefix).to_owned())
+        .collect();
+    assert_eq!(
+        named,
+        [
+            "day:2026-11-03",
+            "flushed:1",
+            "held-until",
+            "minute:29895600",
+            "writers"
+        ]
+    );
     assert_eq!(curseforge.snapshot().await.held_until, None);
     assert_eq!(
         curseforge.snapshot().await.days[0].pools[0]
@@ -808,6 +898,49 @@ async fn a_redis_flap_does_not_let_more_than_the_limit_through() {
     assert_eq!(snapshot.source, CountSource::Redis);
     let pools: Vec<u32> = snapshot.pools.iter().map(|pool| pool.used).collect();
     assert_eq!((snapshot.used, pools), (5, vec![2, 3, 0]));
+    redis.forget().await;
+}
+
+#[tokio::test]
+#[ignore = "needs CONTENT_GATEWAY_TEST_REDIS_URL"]
+async fn the_readout_after_a_redis_pause_holds_what_memory_counted() {
+    let redis = TestRedis::required();
+    let clock = TestClock::at(NOV_3_2026_20H);
+    let open = || {
+        Budget::new(
+            upstream::Source::CurseForge,
+            5,
+            pools(),
+            clock.clone(),
+            Some(redis.open_on(clock.clone())),
+        )
+    };
+    let budget = open();
+    budget.admit(&pool("app", "app"), 3).await.unwrap();
+    let store = &budget.redis.as_ref().unwrap().store;
+    let failed: Option<()> = store
+        .run(|_| async { Err(std::io::Error::other("refused").into()) })
+        .await;
+    assert_eq!(failed, None);
+    budget.admit(&pool("app", "launcher"), 2).await.unwrap();
+    assert!(budget.admit(&pool("sandbox", "jobs"), 4).await.is_err());
+    clock.advance(5_000);
+
+    let minute = |snapshot: &readout::UpstreamBudget| {
+        let pools: Vec<(u32, u32)> = snapshot
+            .pools
+            .iter()
+            .map(|pool| (pool.used, pool.withheld))
+            .collect();
+        (snapshot.used, snapshot.withheld, pools)
+    };
+    let snapshot = budget.snapshot().await;
+    assert_eq!(snapshot.source, CountSource::Redis);
+    assert_eq!(minute(&snapshot), (5, 4, vec![(2, 0), (3, 0), (0, 4)]));
+
+    assert!(budget.admit(&pool("app", "app"), 1).await.is_err());
+    let elsewhere = open().snapshot().await;
+    assert_eq!(minute(&elsewhere), (5, 5, vec![(2, 0), (3, 1), (0, 4)]));
     redis.forget().await;
 }
 
