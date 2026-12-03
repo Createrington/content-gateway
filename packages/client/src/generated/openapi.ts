@@ -6,7 +6,10 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. */
+    /**
+     * Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. A consumer
+     *     marked as owner sees every consumer's pools; any other sees only its own, while the minute's totals cover all.
+     */
     get: operations["readout"];
     put?: never;
     post?: never;
@@ -419,6 +422,11 @@ export interface components {
     /** @description One pool's calls this minute. */
     PoolSnapshot: {
       consumer: string;
+      /**
+       * Format: int32
+       * @description The calls this pool may make a minute, its share of `limitPerMinute`, or null when it may make all of them.
+       */
+      limitPerMinute?: number | null;
       pool: string;
       /**
        * Format: int32
@@ -495,7 +503,7 @@ export interface components {
     Source: "redis" | "memory" | "unavailable";
     /** @description One upstream's budget: this minute over all pools and per pool, the 429 hold, and the last UTC days. */
     UpstreamBudget: {
-      /** @description The UTC days asked for, today first; a day without a single count is left out. */
+      /** @description The UTC days asked for, today first, with the same pools as `pools`; a day without a single count is left out. */
       days: components["schemas"]["DaySnapshot"][];
       /**
        * Format: date-time
@@ -507,7 +515,7 @@ export interface components {
        * @description Calls the minute allows over all pools.
        */
       limitPerMinute: number;
-      /** @description Every pool of every consumer, this minute. */
+      /** @description Every pool of every consumer this minute, or only the caller's own when it is not an owner. */
       pools: components["schemas"]["PoolSnapshot"][];
       /**
        * Format: date-time

@@ -80,6 +80,7 @@ class LoaderVersions(TypedDict):
 
 class PoolSnapshot(TypedDict):
     consumer: str
+    limitPerMinute: NotRequired[int | None]
     pool: str
     used: int
     withheld: int

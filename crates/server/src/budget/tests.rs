@@ -33,30 +33,29 @@ impl Backends {
     }
 
     fn keeping_days(limit: u32, clock: &Arc<TestClock>, days: u32) -> Self {
-        let mut budgets = vec![(
-            CountSource::Memory,
-            Budget::new(
+        Self::built(limit, clock, |budget| budget.keeping_days(days))
+    }
+
+    fn sharing(limit: u32, clock: &Arc<TestClock>, shares: &[(Pool, u32)]) -> Self {
+        Self::built(limit, clock, |budget| {
+            budget.sharing(shares.iter().cloned())
+        })
+    }
+
+    fn built(limit: u32, clock: &Arc<TestClock>, finish: impl Fn(Budget) -> Budget) -> Self {
+        let open = |redis: Option<Arc<RedisStore>>| {
+            finish(Budget::new(
                 upstream::Source::CurseForge,
                 limit,
                 pools(),
                 clock.clone(),
-                None,
-            )
-            .keeping_days(days),
-        )];
+                redis,
+            ))
+        };
+        let mut budgets = vec![(CountSource::Memory, open(None))];
         let redis = TestRedis::from_env();
         if let Some(redis) = &redis {
-            budgets.push((
-                CountSource::Redis,
-                Budget::new(
-                    upstream::Source::CurseForge,
-                    limit,
-                    pools(),
-                    clock.clone(),
-                    Some(redis.open()),
-                )
-                .keeping_days(days),
-            ));
+            budgets.push((CountSource::Redis, open(Some(redis.open()))));
         }
         Self { redis, budgets }
     }
@@ -156,6 +155,85 @@ async fn withheld_counts_calls_like_used_does() {
         assert_eq!((snapshot.used, snapshot.withheld), (4, 3), "{source:?}");
         assert_eq!(snapshot.pools[1].withheld, 3, "{source:?}");
         assert_eq!(snapshot.days[0].pools[0].counts.withheld, 3, "{source:?}");
+    }
+    backends.forget().await;
+}
+
+#[tokio::test]
+async fn a_pool_with_a_share_stops_at_it_while_the_others_go_on() {
+    let clock = TestClock::at(NOV_3_2026_20H);
+    let backends = Backends::sharing(10, &clock, &[(pool("sandbox", "jobs"), 30)]);
+    for (source, budget) in &backends.budgets {
+        assert_eq!(budget.admit(&pool("sandbox", "jobs"), 2).await, Ok(()));
+        assert_eq!(
+            budget.admit(&pool("sandbox", "jobs"), 2).await,
+            Err(Refusal::ShareSpent {
+                retry_after_ms: 60_000
+            }),
+            "{source:?}"
+        );
+        assert_eq!(budget.admit(&pool("sandbox", "jobs"), 1).await, Ok(()));
+        assert_eq!(budget.admit(&pool("app", "launcher"), 7).await, Ok(()));
+
+        let snapshot = budget.snapshot().await;
+        let limits: Vec<(String, u32, u32, Option<u32>)> = snapshot
+            .pools
+            .iter()
+            .map(|pool| {
+                (
+                    pool.pool.clone(),
+                    pool.used,
+                    pool.withheld,
+                    pool.limit_per_minute,
+                )
+            })
+            .collect();
+        assert_eq!(
+            limits,
+            [
+                ("launcher".to_owned(), 7, 0, None),
+                ("app".to_owned(), 0, 0, None),
+                ("jobs".to_owned(), 3, 2, Some(3)),
+            ],
+            "{source:?}"
+        );
+    }
+    backends.forget().await;
+}
+
+#[tokio::test]
+async fn a_request_larger_than_the_pool_s_share_is_refused_for_good() {
+    let clock = TestClock::at(NOV_3_2026_20H);
+    let backends = Backends::sharing(300, &clock, &[(pool("sandbox", "jobs"), 1)]);
+    for (source, budget) in &backends.budgets {
+        assert!(budget.fits_a_minute(&pool("sandbox", "jobs"), 3));
+        assert!(!budget.fits_a_minute(&pool("sandbox", "jobs"), 4));
+        assert!(budget.fits_a_minute(&pool("app", "app"), 300));
+        assert_eq!(
+            budget.admit(&pool("sandbox", "jobs"), 4).await,
+            Err(Refusal::TooLarge {
+                calls: 4,
+                limit_per_minute: 3
+            }),
+            "{source:?}"
+        );
+    }
+    backends.forget().await;
+}
+
+#[tokio::test]
+async fn the_whole_minute_spent_is_told_before_a_share() {
+    let clock = TestClock::at(NOV_3_2026_20H);
+    let backends = Backends::sharing(4, &clock, &[(pool("sandbox", "jobs"), 50)]);
+    for (source, budget) in &backends.budgets {
+        assert_eq!(budget.admit(&pool("app", "app"), 4).await, Ok(()));
+        assert_eq!(
+            budget.admit(&pool("sandbox", "jobs"), 1).await,
+            Err(Refusal::Spent {
+                retry_after_ms: 60_000
+            }),
+            "{source:?}"
+        );
     }
     backends.forget().await;
 }
@@ -325,7 +403,7 @@ fn the_script_decides_with_the_same_verdict_codes() {
             "{verdict:?}"
         );
     }
-    assert_eq!(Verdict::of_code(4), None);
+    assert_eq!(Verdict::of_code(5), None);
 }
 
 #[test]

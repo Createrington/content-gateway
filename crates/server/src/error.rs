@@ -197,6 +197,14 @@ impl ApiError {
                 ),
                 Some(retry_after_ms),
             ),
+            Refusal::ShareSpent { retry_after_ms } => (
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::BudgetSpent,
+                    format!("this pool has spent its share of {source} this minute"),
+                ),
+                Some(retry_after_ms),
+            ),
             Refusal::Hold { retry_after_ms } => (
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -213,7 +221,7 @@ impl ApiError {
                     StatusCode::PAYLOAD_TOO_LARGE,
                     ErrorCode::RequestTooLarge,
                     format!(
-                        "this request needs {calls} calls to {source}, more than the {limit_per_minute} a minute allows; split it"
+                        "this request needs {calls} calls to {source}, more than the {limit_per_minute} a minute allows this pool; split it"
                     ),
                 ),
                 None,
@@ -308,6 +316,26 @@ mod tests {
                 "retryAfterMs": 12_300,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_spent_share_is_a_spent_budget_that_names_the_pool() {
+        let (status, headers, body) = parts(ApiError::refused(
+            Refusal::ShareSpent {
+                retry_after_ms: 2_000,
+            },
+            "jobs",
+            "CurseForge",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        assert_eq!(body["code"], "BUDGET_SPENT");
+        assert_eq!(
+            body["message"],
+            "this pool has spent its share of CurseForge this minute"
+        );
+        assert_eq!(body["pool"], "jobs");
     }
 
     #[tokio::test]

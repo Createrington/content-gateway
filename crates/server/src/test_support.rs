@@ -22,7 +22,7 @@ use crate::{
     app::{self, Addresses, AppState, Timeouts},
     budget::DEFAULT_HISTORY_DAYS,
     clock::{Clock, SystemClock, TestClock},
-    config::{ApiKey, Config, Consumer, Token},
+    config::{ApiKey, Config, Consumer, PoolConfig, Token},
     redis_store::RedisStore,
 };
 
@@ -192,7 +192,14 @@ pub(crate) fn consumer(name: &str, token: &str, pools: &[&str]) -> Consumer {
     Consumer {
         name: name.to_owned(),
         token: Token::new(token),
-        pools: pools.iter().map(|pool| (*pool).to_owned()).collect(),
+        pools: pools
+            .iter()
+            .map(|pool| PoolConfig {
+                name: (*pool).to_owned(),
+                share: None,
+            })
+            .collect(),
+        owner: false,
     }
 }
 

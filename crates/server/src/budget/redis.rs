@@ -6,7 +6,7 @@ use std::{
 
 use redis::{ParsingError, RedisResult, Script, Value, aio::ConnectionManager};
 
-use super::{Budget, Counts, DayCounts, MAX_HISTORY_DAYS, Verdict, utc_date};
+use super::{Budget, Counts, DayCounts, Limits, MAX_HISTORY_DAYS, Verdict, utc_date};
 use crate::{
     auth::Pool,
     clock::{Clock, DAY_MS, MINUTE_MS},
@@ -34,20 +34,24 @@ local calls = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
 local now = tonumber(ARGV[3])
 local held = keep_later_hold(KEYS[2], ARGV[4], now)
-for i = 7, #ARGV, 2 do
+local cap = tonumber(ARGV[7])
+for i = 8, #ARGV, 2 do
   local stored = tonumber(redis.call('HGET', KEYS[1], ARGV[i]) or '0') or 0
   if tonumber(ARGV[i + 1]) > stored then
     redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
   end
 end
 local used = tonumber(redis.call('HGET', KEYS[1], 'used') or '0') or 0
+local pool_used = tonumber(redis.call('HGET', KEYS[1], 'used:' .. ARGV[5]) or '0') or 0
 local verdict = {code_admitted}
-if calls > limit then
+if calls > cap then
   verdict = {code_too_large}
 elseif held > now then
   verdict = {code_held}
 elseif used + calls > limit then
   verdict = {code_spent}
+elseif pool_used + calls > cap then
+  verdict = {code_share_spent}
 end
 local count = 'used'
 if verdict ~= {code_admitted} then count = 'withheld' end
@@ -60,6 +64,7 @@ return {{verdict, held}}
         code_too_large = Verdict::TooLarge.code(),
         code_held = Verdict::Held.code(),
         code_spent = Verdict::Spent.code(),
+        code_share_spent = Verdict::ShareSpent.code(),
     )
 }
 
@@ -115,6 +120,7 @@ impl Budget {
         redis: &Shared,
         pool: &Pool,
         calls: u32,
+        limits: Limits,
         now: u64,
     ) -> Option<(Verdict, u64)> {
         let (held_until_ms, counted) = {
@@ -125,11 +131,12 @@ impl Budget {
         invocation
             .key(redis.hold_key())
             .arg(calls)
-            .arg(self.limit_per_minute)
+            .arg(limits.all)
             .arg(now)
             .arg(held_until_ms)
             .arg(pool.to_string())
-            .arg(MINUTE_KEY_TTL_MS);
+            .arg(MINUTE_KEY_TTL_MS)
+            .arg(limits.pool);
         for (field, count) in counted {
             invocation.arg(field).arg(count);
         }
