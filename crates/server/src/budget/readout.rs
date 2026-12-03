@@ -100,7 +100,8 @@ pub struct PoolSnapshot {
     pub used: u32,
     /// Calls refused this minute.
     pub withheld: u32,
-    /// The calls this pool may make a minute, its share of `limitPerMinute`, or null when it may make all of them.
+    /// The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make
+    /// all of them.
     pub limit_per_minute: Option<u32>,
 }
 

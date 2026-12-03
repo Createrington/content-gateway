@@ -424,7 +424,8 @@ export interface components {
       consumer: string;
       /**
        * Format: int32
-       * @description The calls this pool may make a minute, its share of `limitPerMinute`, or null when it may make all of them.
+       * @description The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make
+       *     all of them.
        */
       limitPerMinute?: number | null;
       pool: string;

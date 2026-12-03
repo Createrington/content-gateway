@@ -1715,7 +1715,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The calls this pool may make a minute, its share of `limitPerMinute`, or null when it may make all of them.",
+            "description": "The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make\nall of them.",
             "minimum": 0
           },
           "pool": {
