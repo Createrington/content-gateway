@@ -266,6 +266,12 @@ fn needs_exactly_one_way_of_naming_consumers() {
 }
 
 #[test]
+fn a_consumer_list_without_a_consumer_is_refused() {
+    assert_eq!(consumers_from("[]"), Err(ConfigError::EmptyConsumers));
+    assert_eq!(consumers_from(" [ ] "), Err(ConfigError::EmptyConsumers));
+}
+
+#[test]
 fn an_empty_variable_counts_as_unset() {
     let json = format!(r#"[{{"name":"app","token":"{TOKEN}","pools":["app"]}}]"#);
     let config = config_from(&[
@@ -461,6 +467,7 @@ fn every_message_names_its_variable() {
                 .to_string(),
         ),
         (CONSUMERS_ENV, consumers("{")),
+        (CONSUMERS_ENV, consumers("[]")),
         (USER_AGENT_ENV, invalid(&[(USER_AGENT_ENV, "a\tb")])),
         (
             TOKEN_ENV,
