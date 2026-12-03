@@ -78,7 +78,7 @@ docker compose up -d
 curl http://127.0.0.1:5005/v1/healthz
 ```
 
-[`compose.yaml`](compose.yaml) runs the newest release image next to a Redis of its own (`maxmemory 1gb`, `volatile-lru`, its data in a volume, no port published). Over the values in `.env` it sets `CONTENT_GATEWAY_HOST=0.0.0.0` and `CONTENT_GATEWAY_PORT=5005` inside the container and `REDIS_URL` to that Redis, and it publishes the port on `127.0.0.1` only. To pin a release, replace `latest` in the file with its version; `docker compose up -d --build` builds this checkout instead.
+[`compose.yaml`](compose.yaml) runs the newest release image next to a Redis of its own (`maxmemory 1gb`, `volatile-lru`, its data in a volume, no port published). Over the values in `.env` it sets `CONTENT_GATEWAY_HOST=0.0.0.0` and `CONTENT_GATEWAY_PORT=5005` inside the container and `REDIS_URL` to that Redis, and it publishes the port on `127.0.0.1` only. To pin a release, replace `latest` in the file with its version; `docker compose up -d --build` builds this checkout instead. When stopped, the gateway lets open requests finish for up to 45 s and then writes the daily counts, so the file gives it 60 s before Docker kills it (Docker's default is 10 s). Give any other runner a stop timeout above 45 s as well, for example `docker stop -t 60`.
 
 Without compose, build and run the image yourself:
 
