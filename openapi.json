@@ -1354,7 +1354,7 @@
           "calls": {
             "type": "integer",
             "format": "int64",
-            "description": "Calls that reached the upstream.",
+            "description": "Calls sent to the upstream, answered or not.",
             "minimum": 0
           },
           "forbidden": {

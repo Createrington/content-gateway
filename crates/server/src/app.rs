@@ -302,6 +302,11 @@ mod tests {
         assert_eq!(body["historyDays"], 90);
         assert_eq!(body["curseforge"]["days"], Value::Array(Vec::new()));
 
+        for days in ["4294967296", "99999999999999999999999"] {
+            let (status, _, _) = get(&format!("/v1/budget?days={days}"), true).await;
+            assert_eq!(status, StatusCode::OK, "{days}");
+        }
+
         for query in ["days=0", "days=-1", "days=many", "days="] {
             let (status, _, body) = get(&format!("/v1/budget?{query}"), true).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");

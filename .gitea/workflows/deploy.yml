@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: |
           errors=$(mktemp)
-          for _ in $(seq 1 30); do
+          for _ in $(seq 1 60); do
             health=$(bash .gitea/scripts/healthz.sh "$DEPLOY_DIR" 2>"$errors" || true)
             if [ "${health#*\"commit\":\""$COMMIT"\"}" != "$health" ] && [ "${health#*\"builtAt\":\""$BUILT_AT"\"}" != "$health" ]; then
               echo "$health"
@@ -165,7 +165,7 @@ jobs:
           fi
           touch "$DEPLOY_DIR/.restart-trigger"
           errors=$(mktemp)
-          for _ in $(seq 1 30); do
+          for _ in $(seq 1 60); do
             if health=$(bash .gitea/scripts/healthz.sh "$DEPLOY_DIR" 2>"$errors"); then
               echo "::warning::Rolled back to $restored, which answers: $health. What failed is kept as $kept"
               exit 0

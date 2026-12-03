@@ -168,6 +168,8 @@ pub enum ConfigError {
     NoConsumers,
     #[error("{CONSUMERS_ENV} and {TOKEN_ENV} are both set, set only one of them")]
     ConsumerSources,
+    #[error("{CONSUMERS_ENV} lists no consumer, so nothing could call the gateway")]
+    EmptyConsumers,
     #[error(
         "{CONSUMERS_ENV} must be a JSON array of {{\"name\", \"token\", \"pools\"}} objects ({category} error at line {line} column {column})"
     )]
@@ -342,6 +344,9 @@ fn parse_consumers(json: &str) -> Result<Vec<Consumer>, ConfigError> {
 }
 
 fn validate_consumers(consumers: &[Consumer]) -> Result<(), ConfigError> {
+    if consumers.is_empty() {
+        return Err(ConfigError::EmptyConsumers);
+    }
     let mut names = HashSet::new();
     for (index, consumer) in consumers.iter().enumerate() {
         if !is_valid_name(&consumer.name) {

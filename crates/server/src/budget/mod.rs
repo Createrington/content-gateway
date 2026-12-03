@@ -4,6 +4,7 @@ mod redis;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    time::Duration,
 };
 
 use jiff::{Timestamp, fmt::rfc2822};
@@ -28,6 +29,7 @@ pub const DEFAULT_HISTORY_DAYS: u32 = 90;
 pub const MAX_HISTORY_DAYS: u32 = 3660;
 const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+const FLUSH_PAUSE: Duration = Duration::from_secs(1);
 
 /// Why calls were not let through: the minute's budget is spent, the upstream answered 429 and the hold has not ended,
 /// or the request needs more calls than a whole minute allows, which no retry can fix.
@@ -105,7 +107,7 @@ struct MinuteCounts {
 /// What one pool did on one UTC day.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub struct DayCounts {
-    /// Calls that reached the upstream.
+    /// Calls sent to the upstream, answered or not.
     pub calls: u64,
     /// Requests answered without a call: from the cache, or by joining a call already in flight.
     pub hits: u64,
@@ -300,6 +302,7 @@ impl Budget {
                     redis
                         .write_days(&memory, &*clock, history_days, false)
                         .await;
+                    tokio::time::sleep(FLUSH_PAUSE).await;
                 }
             });
             flush
@@ -347,6 +350,23 @@ impl Counts {
         };
         *pool_count = pool_count.saturating_add(calls);
         *count = count.saturating_add(calls);
+    }
+
+    fn minute_fields(&self) -> Vec<(String, u32)> {
+        let pools = self.pools.iter().flat_map(|(pool, counts)| {
+            [
+                (format!("used:{pool}"), counts.used),
+                (format!("withheld:{pool}"), counts.withheld),
+            ]
+        });
+        [
+            ("used".to_owned(), self.used),
+            ("withheld".to_owned(), self.withheld),
+        ]
+        .into_iter()
+        .chain(pools)
+        .filter(|(_, count)| *count > 0)
+        .collect()
     }
 
     fn keep_later_hold(&mut self, until_ms: u64) -> u64 {

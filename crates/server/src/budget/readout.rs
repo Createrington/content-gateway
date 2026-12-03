@@ -4,7 +4,7 @@ use axum::{
     Json,
     extract::{Query, State, rejection::QueryRejection},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use utoipa::{IntoParams, ToSchema};
 
 use super::{Budget, DayCounts, MinuteCounts, redis::parse_day_field, timestamp, utc_date};
@@ -86,6 +86,7 @@ pub struct UpstreamBudget {
 pub struct HistoryQuery {
     /// UTC days to answer, today included, 1 up; 14 when left out, and more than the days kept answers the days kept.
     #[param(minimum = 1)]
+    #[serde(default, deserialize_with = "whole_days")]
     pub days: Option<u32>,
 }
 
@@ -130,55 +131,49 @@ impl Budget {
         let dates: Vec<String> = (0..u64::from(days.clamp(1, self.history_days)))
             .map(|days_ago| utc_date(now.saturating_sub(days_ago * DAY_MS)))
             .collect();
-        let _writing = match &self.redis {
-            Some(redis) => Some(redis.writing_days.lock().await),
+        let mut flushes = match &self.redis {
+            Some(redis) => Some(redis.flushes.lock().await),
             None => None,
         };
+        let writer = flushes.as_ref().and_then(|flushes| flushes.writer());
         let (source, stored) = match &self.redis {
             None => (CountSource::Memory, None),
-            Some(redis) => match self.read_redis(redis, now, &dates).await {
+            Some(redis) => match self.read_redis(redis, now, &dates, writer).await {
                 Some(stored) => (CountSource::Redis, Some(stored)),
                 None => (CountSource::Unavailable, None),
             },
         };
+        if let (Some(flushes), Some(stored)) = (flushes.as_mut(), &stored) {
+            flushes.settle(stored.flushed, &self.memory);
+        }
 
         let mut state = self.lock(now);
         if let Some(stored) = &stored {
             state.keep_later_hold(stored.held_until_ms);
         }
-        let (used, withheld, pools) = match &stored {
-            Some(stored) => {
-                let count = |field: &str| {
-                    u32::try_from(stored.minute.get(field).copied().unwrap_or(0))
-                        .unwrap_or(u32::MAX)
-                };
-                let pools = self
-                    .pools
-                    .iter()
-                    .map(|pool| {
-                        let field = pool.to_string();
-                        pool_snapshot(
-                            pool,
-                            MinuteCounts {
-                                used: count(&format!("used:{field}")),
-                                withheld: count(&format!("withheld:{field}")),
-                            },
-                        )
-                    })
-                    .collect();
-                (count("used"), count("withheld"), pools)
-            }
-            None => {
-                let pools = self
-                    .pools
-                    .iter()
-                    .map(|pool| {
-                        pool_snapshot(pool, state.pools.get(pool).copied().unwrap_or_default())
-                    })
-                    .collect();
-                (state.used, state.withheld, pools)
-            }
+        let stored_count = |field: &str| {
+            stored.as_ref().map_or(0, |stored| {
+                u32::try_from(stored.minute.get(field).copied().unwrap_or(0)).unwrap_or(u32::MAX)
+            })
         };
+        let pools = self
+            .pools
+            .iter()
+            .map(|pool| {
+                let counted = state.pools.get(pool).copied().unwrap_or_default();
+                pool_snapshot(
+                    pool,
+                    MinuteCounts {
+                        used: counted.used.max(stored_count(&format!("used:{pool}"))),
+                        withheld: counted
+                            .withheld
+                            .max(stored_count(&format!("withheld:{pool}"))),
+                    },
+                )
+            })
+            .collect();
+        let used = state.used.max(stored_count("used"));
+        let withheld = state.withheld.max(stored_count("withheld"));
 
         let days = dates
             .iter()
@@ -262,6 +257,16 @@ pub async fn readout(
         curseforge,
         modrinth,
     }))
+}
+
+fn whole_days<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    let Some(text) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(D::Error::custom("days is not a whole number"));
+    }
+    Ok(Some(text.parse().unwrap_or(u32::MAX)))
 }
 
 fn pool_snapshot(pool: &Pool, counts: MinuteCounts) -> PoolSnapshot {
