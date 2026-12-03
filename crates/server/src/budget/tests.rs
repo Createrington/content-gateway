@@ -747,6 +747,20 @@ async fn a_batch_whose_answer_was_lost_is_not_counted_twice() {
             .or_default()
             .add_all(applied);
     }
+    assert_eq!(budget.snapshot().await.days[0].pools[0].counts.calls, 1);
+    assert!(
+        budget
+            .redis
+            .as_ref()
+            .unwrap()
+            .flushes
+            .lock()
+            .await
+            .pending
+            .is_none(),
+        "the readout settles a batch Redis already applied"
+    );
+
     budget.record(&pool("app", "app"), Some(200), None).await;
     budget.write_days_at_exit().await;
 
@@ -815,7 +829,7 @@ async fn a_modrinth_budget_keeps_its_own_keys() {
         named,
         [
             "day:2026-11-03",
-            "flushed:1",
+            "flushed",
             "held-until",
             "minute:29895600",
             "writers"

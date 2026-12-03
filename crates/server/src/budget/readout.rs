@@ -131,17 +131,21 @@ impl Budget {
         let dates: Vec<String> = (0..u64::from(days.clamp(1, self.history_days)))
             .map(|days_ago| utc_date(now.saturating_sub(days_ago * DAY_MS)))
             .collect();
-        let _writing = match &self.redis {
+        let mut flushes = match &self.redis {
             Some(redis) => Some(redis.flushes.lock().await),
             None => None,
         };
+        let writer = flushes.as_ref().and_then(|flushes| flushes.writer());
         let (source, stored) = match &self.redis {
             None => (CountSource::Memory, None),
-            Some(redis) => match self.read_redis(redis, now, &dates).await {
+            Some(redis) => match self.read_redis(redis, now, &dates, writer).await {
                 Some(stored) => (CountSource::Redis, Some(stored)),
                 None => (CountSource::Unavailable, None),
             },
         };
+        if let (Some(flushes), Some(stored)) = (flushes.as_mut(), &stored) {
+            flushes.settle(stored.flushed, &self.memory);
+        }
 
         let mut state = self.lock(now);
         if let Some(stored) = &stored {

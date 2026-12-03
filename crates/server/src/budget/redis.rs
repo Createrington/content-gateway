@@ -14,7 +14,6 @@ use crate::{
 };
 
 const MINUTE_KEY_TTL_MS: u64 = 2 * MINUTE_MS;
-const FLUSHED_TTL_MS: u64 = 7 * DAY_MS;
 
 const KEEP_LATER_HOLD: &str = r"
 local function keep_later_hold(key, until_arg, now)
@@ -65,15 +64,15 @@ return {{verdict, held}}
 }
 
 const FLUSH_SCRIPT: &str = r"
-local sent = tonumber(ARGV[1])
-local flushed = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
+local sent = tonumber(ARGV[2])
+local flushed = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0') or 0
 if sent <= flushed then
   return 0
 end
 for i = 3, #ARGV, 3 do
   redis.call('HINCRBY', KEYS[tonumber(ARGV[i])], ARGV[i + 1], ARGV[i + 2])
 end
-redis.call('SET', KEYS[1], sent, 'PX', ARGV[2])
+redis.call('HSET', KEYS[1], ARGV[1], sent)
 return 1
 ";
 
@@ -106,6 +105,7 @@ pub(super) struct Batch {
 pub(super) struct Stored {
     pub(super) minute: HashMap<String, u64>,
     pub(super) held_until_ms: u64,
+    pub(super) flushed: u64,
     pub(super) days: Vec<HashMap<String, u64>>,
 }
 
@@ -155,11 +155,13 @@ impl Budget {
         redis: &Shared,
         now: u64,
         dates: &[String],
+        writer: Option<u64>,
     ) -> Option<Stored> {
         let mut pipeline = redis::pipe();
         pipeline
             .hgetall(redis.minute_key(now))
-            .get(redis.hold_key());
+            .get(redis.hold_key())
+            .hget(redis.flushed_key(), writer.unwrap_or(0));
         for date in dates {
             pipeline.hgetall(redis.day_key(date));
         }
@@ -193,12 +195,14 @@ impl Stored {
         };
         let minute = redis::from_redis_value(next()?)?;
         let held_until_ms = redis::from_redis_value::<Option<u64>>(next()?)?.unwrap_or(0);
+        let flushed = redis::from_redis_value::<Option<u64>>(next()?)?.unwrap_or(0);
         let days = replies
             .map(redis::from_redis_value)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             minute,
             held_until_ms,
+            flushed,
             days,
         })
     }
@@ -240,8 +244,8 @@ impl Shared {
         self.key("writers")
     }
 
-    fn flushed_key(&self, writer: u64) -> String {
-        self.key(&format!("flushed:{writer}"))
+    fn flushed_key(&self) -> String {
+        self.key("flushed")
     }
 
     async fn run<T, F, Fut>(&self, even_if_paused: bool, operation: F) -> Option<T>
@@ -318,8 +322,8 @@ impl Shared {
                 *flushes.writer.insert(writer)
             }
         };
-        let mut invocation = self.flush.key(self.flushed_key(writer));
-        invocation.arg(batch.number).arg(FLUSHED_TTL_MS);
+        let mut invocation = self.flush.key(self.flushed_key());
+        invocation.arg(writer).arg(batch.number);
         let mut day_keys: HashMap<&str, usize> = HashMap::new();
         for (date, pool, counts) in &batch.counts {
             let next = day_keys.len() + 2;
@@ -361,6 +365,18 @@ impl Shared {
             .await;
         if deleted.is_some() {
             flushes.trimmed_on_day = Some(today);
+        }
+    }
+}
+
+impl Flushes {
+    pub(super) fn writer(&self) -> Option<u64> {
+        self.writer
+    }
+
+    pub(super) fn settle(&mut self, flushed: u64, memory: &Mutex<Counts>) {
+        if let Some(batch) = self.pending.take_if(|batch| batch.number <= flushed) {
+            take_written(memory, batch.counts);
         }
     }
 }
