@@ -105,7 +105,6 @@ jobs:
           fi
           echo "PREVIOUS_COMMIT=$(printf '%s' "$running" | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')" >> "$GITHUB_ENV"
           mv "$DEPLOY_DIR/content-gateway.new" "$DEPLOY_DIR/content-gateway"
-          echo "INSTALLED=true" >> "$GITHUB_ENV"
           touch "$DEPLOY_DIR/.restart-trigger"
           chown --reference="$DEPLOY_DIR" "$DEPLOY_DIR/.restart-trigger"
 
@@ -134,13 +133,17 @@ jobs:
         run: |
           restored=
           kept=
-          if [ "${ROTATED:-}" = true ] && [ -f "$DEPLOY_DIR/content-gateway.previous" ]; then
+          binary_restored=false
+          # A cancel can stop the install step between its moves, before ROTATED reaches this step.
+          if [ -f "$DEPLOY_DIR/content-gateway.previous" ] \
+            && { [ "${ROTATED:-}" = true ] || [ ! -f "$DEPLOY_DIR/content-gateway" ]; }; then
             if [ -f "$DEPLOY_DIR/content-gateway" ]; then
               mv "$DEPLOY_DIR/content-gateway" "$DEPLOY_DIR/content-gateway.failed"
+              kept="content-gateway.failed"
             fi
             mv "$DEPLOY_DIR/content-gateway.previous" "$DEPLOY_DIR/content-gateway"
             restored="the previous build"
-            kept="content-gateway.failed"
+            binary_restored=true
           fi
           if [ "${ENV_ROTATED:-}" = true ] && [ -f "$DEPLOY_DIR/.env.previous" ]; then
             cp -p "$DEPLOY_DIR/.env" "$DEPLOY_DIR/.env.failed"
@@ -152,7 +155,7 @@ jobs:
             echo "Nothing to roll back: this run replaced neither the build nor .env"
             exit 0
           fi
-          if [ "${INSTALLED:-}" = true ] && [ "${ROTATED:-}" != true ]; then
+          if [ "$binary_restored" = false ] && cmp -s build/content-gateway "$DEPLOY_DIR/content-gateway"; then
             want=this expected="this run's build"
           elif [ -n "${PREVIOUS_COMMIT:-}" ]; then
             want=previous expected="the build that ran before, $PREVIOUS_COMMIT"
@@ -174,12 +177,12 @@ jobs:
           for _ in $(seq 1 60); do
             health=$(bash .gitea/scripts/healthz.sh "$DEPLOY_DIR" 2>"$errors" || true)
             if [ -n "$health" ] && answers_expected "$health"; then
-              echo "::warning::Rolled back to $restored, which answers: $health. What failed is kept as $kept"
+              echo "::warning::Rolled back to $restored, which answers: $health.${kept:+ What failed is kept as $kept.}"
               exit 0
             fi
             sleep 2
           done
-          echo "::error::Rolled back to $restored, but /v1/healthz did not answer with $expected. Last answer: ${health:-none}. What failed is kept as $kept"
+          echo "::error::Rolled back to $restored, but /v1/healthz did not answer with $expected. Last answer: ${health:-none}.${kept:+ What failed is kept as $kept.}"
           if [ -s "$errors" ]; then
             echo "The last probe reported:"
             cat "$errors"
