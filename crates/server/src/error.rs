@@ -48,9 +48,11 @@ pub struct ApiError {
     message: String,
     /// The pool the refused call would have drawn from, on a refused call and an unknown pool.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pool: Option<String>,
     /// When the next call can go out, on a refused call. `Retry-After` carries the same in whole seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     retry_after_ms: Option<u64>,
 }
 

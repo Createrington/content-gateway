@@ -1294,17 +1294,11 @@
             "description": "What happened, in one sentence for a log line."
           },
           "pool": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "The pool the refused call would have drawn from, on a refused call and an unknown pool."
           },
           "retryAfterMs": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
             "description": "When the next call can go out, on a refused call. `Retry-After` carries the same in whole seconds.",
             "minimum": 0
@@ -1467,7 +1461,9 @@
         "description": "What `/v1/healthz` answers: the running gateway's version and build.",
         "required": [
           "status",
-          "version"
+          "version",
+          "commit",
+          "builtAt"
         ],
         "properties": {
           "builtAt": {
@@ -1504,6 +1500,7 @@
           "component",
           "major",
           "version",
+          "released",
           "manifest"
         ],
         "properties": {
@@ -1566,6 +1563,7 @@
         "description": "One build of a loader.",
         "required": [
           "version",
+          "minecraft",
           "stable",
           "recommended"
         ],
@@ -1596,6 +1594,7 @@
         "description": "What `GET /v1/minecraft/loaders/{loader}/versions` answers.",
         "required": [
           "loader",
+          "minecraft",
           "versions"
         ],
         "properties": {
@@ -1646,7 +1645,9 @@
         "required": [
           "id",
           "type",
-          "releaseTime"
+          "releaseTime",
+          "javaMajor",
+          "javaComponent"
         ],
         "properties": {
           "id": {
@@ -1703,7 +1704,8 @@
           "consumer",
           "pool",
           "used",
-          "withheld"
+          "withheld",
+          "limitPerMinute"
         ],
         "properties": {
           "consumer": {
@@ -1783,6 +1785,11 @@
         "description": "What `POST /v1/resolve` answers for each file asked for.",
         "required": [
           "fileId",
+          "source",
+          "url",
+          "sha1",
+          "fileName",
+          "size",
           "retry"
         ],
         "properties": {
@@ -1879,6 +1886,7 @@
           "used",
           "withheld",
           "resetsAt",
+          "heldUntil",
           "pools",
           "days"
         ],
@@ -1939,7 +1947,7 @@
         "properties": {
           "algorithm": {
             "type": "string",
-            "description": "`sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.",
+            "description": "`sha1` (the default), kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.",
             "example": "sha1"
           },
           "hashes": {

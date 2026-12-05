@@ -62,6 +62,7 @@ pub struct LoaderQuery {
 pub struct LoaderVersions {
     loader: Loader,
     /// The Minecraft version the list was narrowed to, or null for every build.
+    #[schema(required)]
     minecraft: Option<String>,
     /// Newest first.
     versions: Vec<LoaderVersion>,
@@ -74,6 +75,7 @@ pub struct LoaderVersion {
     version: String,
     /// The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,
     /// and for a NeoForge build whose own version does not name one.
+    #[schema(required)]
     minecraft: Option<String>,
     /// False for a beta or pre-release build.
     stable: bool,

@@ -235,12 +235,12 @@ export interface components {
       /** @description What happened, in one sentence for a log line. */
       message: string;
       /** @description The pool the refused call would have drawn from, on a refused call and an unknown pool. */
-      pool?: string | null;
+      pool?: string;
       /**
        * Format: int64
        * @description When the next call can go out, on a refused call. `Retry-After` carries the same in whole seconds.
        */
-      retryAfterMs?: number | null;
+      retryAfterMs?: number;
     };
     /** @description What `/v1/budget` answers: one budget per upstream, under one history and one source. */
     BudgetSnapshot: {
@@ -330,9 +330,9 @@ export interface components {
     /** @description What `/v1/healthz` answers: the running gateway's version and build. */
     Health: {
       /** @description When the binary was built, ISO 8601 in UTC, when the build said. */
-      builtAt?: string | null;
+      builtAt: string | null;
       /** @description The commit the binary was built from, when the build said. */
-      commit?: string | null;
+      commit: string | null;
       /**
        * @description Always `ok` when the gateway answers at all.
        * @example ok
@@ -356,7 +356,7 @@ export interface components {
       manifest: components["schemas"]["RuntimeManifest"];
       platform: string;
       /** @description When Mojang released this build of the runtime, ISO 8601, or null when Mojang does not say. */
-      released?: string | null;
+      released: string | null;
       /** @description The Java version Mojang lists, such as `21.0.7` or `8u202`. */
       version: string;
     };
@@ -376,7 +376,7 @@ export interface components {
        * @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,
        *     and for a NeoForge build whose own version does not name one.
        */
-      minecraft?: string | null;
+      minecraft: string | null;
       /** @description True for the build its maintainers recommend for the Minecraft version, where they say. */
       recommended: boolean;
       /** @description False for a beta or pre-release build. */
@@ -388,7 +388,7 @@ export interface components {
     LoaderVersions: {
       loader: components["schemas"]["Loader"];
       /** @description The Minecraft version the list was narrowed to, or null for every build. */
-      minecraft?: string | null;
+      minecraft: string | null;
       /** @description Newest first. */
       versions: components["schemas"]["LoaderVersion"][];
     };
@@ -404,12 +404,12 @@ export interface components {
     MinecraftVersionDetails: {
       id: string;
       /** @description Mojang's runtime for it, such as `java-runtime-delta`, the `component` of `GET /v1/minecraft/java`; null when Mojang does not say. */
-      javaComponent?: string | null;
+      javaComponent: string | null;
       /**
        * Format: int32
        * @description The major version of the Java the version runs on, such as 21, or null when Mojang does not say.
        */
-      javaMajor?: number | null;
+      javaMajor: number | null;
       releaseTime: string;
       type: components["schemas"]["VersionType"];
     };
@@ -427,7 +427,7 @@ export interface components {
        * @description The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make
        *     all of them.
        */
-      limitPerMinute?: number | null;
+      limitPerMinute: number | null;
       pool: string;
       /**
        * Format: int32
@@ -450,22 +450,22 @@ export interface components {
       /** Format: int64 */
       fileId: number;
       /** @description The file's name as CurseForge lists it, null when CurseForge does not know the file. */
-      fileName?: string | null;
+      fileName: string | null;
       /**
        * @description True when a source could not be asked for the file, so that a null `source` is worth asking again later
        *     rather than remembering.
        */
       retry: boolean;
       /** @description The file's SHA-1 as CurseForge lists it, null when CurseForge does not know the file. */
-      sha1?: string | null;
+      sha1: string | null;
       /**
        * Format: int64
        * @description The file's size in bytes as CurseForge lists it, null when CurseForge does not know the file.
        */
-      size?: number | null;
-      source?: components["schemas"]["FileSource"] | null;
+      size: number | null;
+      source: components["schemas"]["FileSource"] | null;
       /** @description The address to download the file from, or null when no source has it. */
-      url?: string | null;
+      url: string | null;
     };
     /** @description The body of `POST /v1/resolve`. */
     ResolveRequest: {
@@ -510,7 +510,7 @@ export interface components {
        * Format: date-time
        * @description Until when the upstream's 429 holds every call off, ISO 8601, or null while no hold is on.
        */
-      heldUntil?: string | null;
+      heldUntil: string | null;
       /**
        * Format: int32
        * @description Calls the minute allows over all pools.
@@ -537,7 +537,7 @@ export interface components {
     /** @description The body of `POST /v1/modrinth/version_files`. */
     VersionFilesRequest: {
       /**
-       * @description `sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
+       * @description `sha1` (the default), kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
        * @example sha1
        */
       algorithm?: string;

@@ -68,14 +68,19 @@ pub enum FileSource {
 pub struct ResolvedFile {
     file_id: u64,
     /// Where `url` comes from, or null when no source has the file.
+    #[schema(required)]
     source: Option<FileSource>,
     /// The address to download the file from, or null when no source has it.
+    #[schema(required)]
     url: Option<String>,
     /// The file's SHA-1 as CurseForge lists it, null when CurseForge does not know the file.
+    #[schema(required)]
     pub sha1: Option<String>,
     /// The file's name as CurseForge lists it, null when CurseForge does not know the file.
+    #[schema(required)]
     file_name: Option<String>,
     /// The file's size in bytes as CurseForge lists it, null when CurseForge does not know the file.
+    #[schema(required)]
     size: Option<u64>,
     /// True when a source could not be asked for the file, so that a null `source` is worth asking again later
     /// rather than remembering.

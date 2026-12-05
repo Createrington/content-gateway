@@ -83,8 +83,10 @@ pub struct MinecraftVersionDetails {
     kind: VersionType,
     release_time: String,
     /// The major version of the Java the version runs on, such as 21, or null when Mojang does not say.
+    #[schema(required)]
     java_major: Option<u32>,
     /// Mojang's runtime for it, such as `java-runtime-delta`, the `component` of `GET /v1/minecraft/java`; null when Mojang does not say.
+    #[schema(required)]
     java_component: Option<String>,
 }
 
