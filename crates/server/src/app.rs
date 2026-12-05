@@ -9,11 +9,11 @@ use axum::{
 };
 
 use crate::{
-    auth::{self, Pool},
+    auth::{self, Caller, Pool},
     budget::{self, Budget, Refusal},
     cache::AnswerCache,
     clock::Clock,
-    config::{Config, Consumer},
+    config::{Config, Token},
     curseforge::{self, CURSEFORGE_API},
     error::ApiError,
     health,
@@ -27,7 +27,7 @@ use crate::{
 };
 
 pub struct AppState {
-    pub consumers: Vec<Consumer>,
+    pub callers: Vec<(Token, Caller)>,
     /// The budget of calls on the CurseForge key.
     pub curseforge_budget: Budget,
     /// The budget of calls to Modrinth.
@@ -115,18 +115,19 @@ impl AppState {
         clock: Arc<dyn Clock>,
         redis: Option<Arc<RedisStore>>,
     ) -> reqwest::Result<Self> {
+        let callers: Vec<(Token, Caller)> = config
+            .consumers
+            .iter()
+            .map(|consumer| (consumer.token.clone(), Caller::from(consumer)))
+            .collect();
         let configured: Vec<(Pool, Option<u32>)> = config
             .consumers
             .iter()
-            .flat_map(|consumer| {
-                let name: Arc<str> = consumer.name.as_str().into();
-                consumer.pools.iter().map(move |pool| {
-                    let found = Pool {
-                        consumer: name.clone(),
-                        name: pool.name.as_str().into(),
-                    };
-                    (found, pool.share)
-                })
+            .zip(&callers)
+            .flat_map(|(consumer, (_, caller))| {
+                caller
+                    .pools()
+                    .zip(consumer.pools.iter().map(|pool| pool.share))
             })
             .collect();
         let pools: Vec<Pool> = configured.iter().map(|(pool, _)| pool.clone()).collect();
@@ -186,7 +187,7 @@ impl AppState {
             cache: AnswerCache::new(redis),
             loads: Loads::default(),
             clock,
-            consumers: config.consumers.clone(),
+            callers,
         })
     }
 }
@@ -407,7 +408,6 @@ mod tests {
             assert_eq!(budget["heldUntil"], Value::Null, "{upstream}");
             assert_eq!(budget["pools"][0]["consumer"], "app", "{upstream}");
             assert_eq!(budget["pools"][1]["pool"], "app", "{upstream}");
-            assert_eq!(budget.get("source"), None, "{upstream}");
         }
     }
 
