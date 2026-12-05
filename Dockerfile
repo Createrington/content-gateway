@@ -6,8 +6,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 ARG CONTENT_GATEWAY_COMMIT
 ARG CONTENT_GATEWAY_BUILT_AT
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# Every build on one daemon shares these caches: locked, or one build can copy another's binary.
+RUN --mount=type=cache,id=content-gateway-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=content-gateway-target,target=/src/target,sharing=locked \
     cargo build --release --locked --bin content-gateway \
     && cp target/release/content-gateway /content-gateway
 

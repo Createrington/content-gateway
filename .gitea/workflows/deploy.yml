@@ -45,30 +45,15 @@ jobs:
           echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
-      - name: Ensure the docker CLI with BuildKit
-        shell: bash
-        run: |
-          if ! command -v docker >/dev/null 2>&1; then
-            if command -v sudo >/dev/null 2>&1; then SUDO=sudo; else SUDO=; fi
-            $SUDO apt-get update
-            $SUDO apt-get install -y --no-install-recommends docker.io docker-buildx
-          fi
-          docker buildx version
+      - name: Build the static binary
+        uses: ./.ci/actions/docker-binary
+        with:
+          commit: ${{ env.COMMIT }}
+          built-at: ${{ env.BUILT_AT }}
 
       - name: Pull the health probe image
         shell: bash
         run: bash .gitea/scripts/healthz.sh --pull
-
-      - name: Build the static binary
-        shell: bash
-        run: |
-          docker build \
-            --target binary \
-            --output type=local,dest=build \
-            --build-arg CONTENT_GATEWAY_COMMIT="$COMMIT" \
-            --build-arg CONTENT_GATEWAY_BUILT_AT="$BUILT_AT" \
-            .
-          test -x build/content-gateway
 
       - name: Install the Infisical CLI pinned in the lockfile
         uses: ./.ci/actions/setup
@@ -118,7 +103,9 @@ jobs:
           else
             echo "The running build is already $COMMIT, content-gateway.previous stays the older build"
           fi
+          echo "PREVIOUS_COMMIT=$(printf '%s' "$running" | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')" >> "$GITHUB_ENV"
           mv "$DEPLOY_DIR/content-gateway.new" "$DEPLOY_DIR/content-gateway"
+          echo "INSTALLED=true" >> "$GITHUB_ENV"
           touch "$DEPLOY_DIR/.restart-trigger"
           chown --reference="$DEPLOY_DIR" "$DEPLOY_DIR/.restart-trigger"
 
@@ -142,13 +129,15 @@ jobs:
           exit 1
 
       - name: Put back what this run replaced when the gateway did not answer
-        if: failure()
+        if: failure() || cancelled()
         shell: bash
         run: |
           restored=
           kept=
           if [ "${ROTATED:-}" = true ] && [ -f "$DEPLOY_DIR/content-gateway.previous" ]; then
-            mv "$DEPLOY_DIR/content-gateway" "$DEPLOY_DIR/content-gateway.failed"
+            if [ -f "$DEPLOY_DIR/content-gateway" ]; then
+              mv "$DEPLOY_DIR/content-gateway" "$DEPLOY_DIR/content-gateway.failed"
+            fi
             mv "$DEPLOY_DIR/content-gateway.previous" "$DEPLOY_DIR/content-gateway"
             restored="the previous build"
             kept="content-gateway.failed"
@@ -163,16 +152,34 @@ jobs:
             echo "Nothing to roll back: this run replaced neither the build nor .env"
             exit 0
           fi
+          if [ "${INSTALLED:-}" = true ] && [ "${ROTATED:-}" != true ]; then
+            want=this expected="this run's build"
+          elif [ -n "${PREVIOUS_COMMIT:-}" ]; then
+            want=previous expected="the build that ran before, $PREVIOUS_COMMIT"
+          else
+            want=other expected="a build other than this run's"
+          fi
+          answers_expected() {
+            local health=$1 this_build=false
+            if [ "${health#*\"builtAt\":\""$BUILT_AT"\"}" != "$health" ]; then this_build=true; fi
+            case "$want" in
+              this) [ "$this_build" = true ] ;;
+              previous) [ "$this_build" = false ] && [ "${health#*\"commit\":\""$PREVIOUS_COMMIT"\"}" != "$health" ] ;;
+              *) [ "$this_build" = false ] ;;
+            esac
+          }
           touch "$DEPLOY_DIR/.restart-trigger"
           errors=$(mktemp)
+          health=
           for _ in $(seq 1 60); do
-            if health=$(bash .gitea/scripts/healthz.sh "$DEPLOY_DIR" 2>"$errors"); then
+            health=$(bash .gitea/scripts/healthz.sh "$DEPLOY_DIR" 2>"$errors" || true)
+            if [ -n "$health" ] && answers_expected "$health"; then
               echo "::warning::Rolled back to $restored, which answers: $health. What failed is kept as $kept"
               exit 0
             fi
             sleep 2
           done
-          echo "::error::Rolled back to $restored, but the gateway does not answer /v1/healthz either. What failed is kept as $kept"
+          echo "::error::Rolled back to $restored, but /v1/healthz did not answer with $expected. Last answer: ${health:-none}. What failed is kept as $kept"
           if [ -s "$errors" ]; then
             echo "The last probe reported:"
             cat "$errors"
