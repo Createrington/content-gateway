@@ -342,7 +342,7 @@ async fn a_single_file_joins_a_batch_already_loading_it() {
         tokio::spawn(async move { get(&router, "/v1/curseforge/mods/5/files/50").await })
     };
     until("the single lookup joining it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();
@@ -369,7 +369,7 @@ async fn a_single_file_that_joined_a_failing_batch_does_not_wait_for_a_second_ca
         tokio::spawn(async move { get(&router, "/v1/curseforge/mods/5/files/50").await })
     };
     until("the single lookup joining it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();
@@ -397,7 +397,7 @@ async fn a_single_file_that_joined_a_refused_batch_makes_its_own_call() {
         post_json(&gateway.router, "/v1/curseforge/mods/files", &batch),
         get(&gateway.router, "/v1/curseforge/mods/5/files/50"),
     );
-    assert_eq!(gateway.state.cache.joined(), 1);
+    assert_eq!(gateway.state.loads.joined(), 1);
     assert_eq!(refused.json()["code"], "BUDGET_SPENT");
     assert_eq!(single.status, StatusCode::OK);
     assert_eq!(single.body, format!(r#"{{"data":{}}}"#, file_row(50)));
@@ -466,7 +466,7 @@ async fn a_batch_joins_a_single_lookup_already_running() {
             async move { post_json(&router, "/v1/curseforge/mods", r#"{"modIds":[1]}"#).await },
         )
     };
-    until("the batch joining it", || gateway.state.cache.joined() == 1).await;
+    until("the batch joining it", || gateway.state.loads.joined() == 1).await;
     gate.open();
     let got = batch.await.unwrap();
     single.await.unwrap();
@@ -557,7 +557,7 @@ async fn a_joined_answer_without_a_row_fails_the_batch_instead_of_dropping_the_i
             async move { post_json(&router, "/v1/curseforge/mods", r#"{"modIds":[1]}"#).await },
         )
     };
-    until("the batch joining it", || gateway.state.cache.joined() == 1).await;
+    until("the batch joining it", || gateway.state.loads.joined() == 1).await;
     gate.open();
     let got = batch.await.unwrap();
     assert_eq!(single.await.unwrap().status, StatusCode::OK);

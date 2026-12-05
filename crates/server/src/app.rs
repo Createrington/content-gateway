@@ -11,17 +11,18 @@ use axum::{
 use crate::{
     auth::{self, Pool},
     budget::{self, Budget, Refusal},
-    cache::{Answer, AnswerCache, LoadFailure},
+    cache::AnswerCache,
     clock::Clock,
     config::{Config, Consumer},
     curseforge::{self, CURSEFORGE_API},
     error::ApiError,
     health,
+    load::{LoadFailure, Loads},
     modrinth::{self, MODRINTH_API},
     openapi,
     redis_store::RedisStore,
     resolve::{self, CURSEFORGE_CDN, Cdn},
-    upstream::{Source, Upstream},
+    upstream::{Answer, Source, Upstream},
     versions::{self, FABRIC_META, FORGE_FILES, MOJANG_META, Meta, NEOFORGE_MAVEN},
 };
 
@@ -36,6 +37,7 @@ pub struct AppState {
     pub cdn: Cdn,
     pub meta: Meta,
     pub cache: AnswerCache,
+    pub loads: Loads,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -182,6 +184,7 @@ impl AppState {
                 timeouts.meta_wait,
             )?,
             cache: AnswerCache::new(redis),
+            loads: Loads::default(),
             clock,
             consumers: config.consumers.clone(),
         })

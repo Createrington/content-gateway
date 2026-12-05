@@ -13,14 +13,15 @@ use utoipa::ToSchema;
 use crate::{
     app::AppState,
     auth::Pool,
-    cache::{Answer, Entry},
+    cache::Entry,
     clock::{DAY_MS, HOUR_MS, MINUTE_MS},
     error::ApiError,
     ids::{SHA1_LENGTH, distinct, sha1_of},
+    keys,
     load::{self, PerId},
     passthrough::{self, Freshness, Keeping, Request, Routes, fresh},
     reply,
-    upstream::Source,
+    upstream::{Answer, Source},
 };
 
 pub const MODRINTH_API: &str = "https://api.modrinth.com/v2";
@@ -101,7 +102,7 @@ impl PerId for VersionFiles {
     const KNOWS_NONE_AS_404: bool = false;
 
     fn key(self, hash: &String) -> String {
-        format!("modrinth:sha1:{hash}")
+        keys::modrinth_sha1(hash)
     }
 
     fn path(self) -> &'static str {

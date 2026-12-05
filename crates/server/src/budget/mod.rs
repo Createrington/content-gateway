@@ -164,7 +164,7 @@ impl Budget {
             shares: HashMap::new(),
             clock,
             memory: Arc::default(),
-            redis: redis.map(|store| Arc::new(Shared::new(store, upstream.namespace()))),
+            redis: redis.map(|store| Arc::new(Shared::new(store, upstream))),
             flush: OnceLock::new(),
         }
     }

@@ -10,9 +10,10 @@ use axum::{
 use crate::{
     app::AppState,
     auth::Pool,
-    cache::{AnswerCache, CacheStatus, Entry, LoadFailure, Outcome, load_key},
+    cache::{CacheStatus, Entry},
     error::ApiError,
-    load::{self, How},
+    keys,
+    load::{self, How, LoadFailure, Outcome, load_key},
     reply::{failed, respond},
     upstream::Source,
 };
@@ -238,7 +239,7 @@ pub async fn answer<R: Routes>(state: Arc<AppState>, request: Request) -> Respon
     };
     let key = keeping
         .key
-        .unwrap_or_else(|| source.key(&cache_key(&path, query.as_deref())));
+        .unwrap_or_else(|| keys::passthrough(source, cache_key(&path, query.as_deref())));
     let get = Get {
         state,
         source,
@@ -349,9 +350,9 @@ impl Get {
 
     async fn owner_loading(&self, shared: &str) -> Option<Result<Arc<Entry>, LoadFailure>> {
         let load_key = load_key(shared.to_owned(), self.how.forced);
-        let waiting = self.state.cache.running(&load_key)?;
+        let waiting = self.state.loads.running(&load_key)?;
         Some(
-            AnswerCache::wait(waiting)
+            load::wait(waiting)
                 .await
                 .map_or(Err(LoadFailure::Lost), |outcome| outcome.loaded),
         )

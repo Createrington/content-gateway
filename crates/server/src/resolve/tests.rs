@@ -381,7 +381,7 @@ async fn a_check_of_the_same_file_joins_the_one_running() {
         async move { post_json(&router, "/v1/resolve", r#"{"fileIds":[1003]}"#).await }
     });
     until("the second check to join it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();
@@ -427,10 +427,7 @@ async fn a_check_outlives_the_request_that_started_it_and_is_kept_for_the_retry(
     assert_eq!(gave_up.json()["files"][0]["retry"], true);
 
     gate.open();
-    until("the check to finish", || {
-        gateway.state.cache.loads_running() == 0
-    })
-    .await;
+    until("the check to finish", || gateway.state.loads.count() == 0).await;
     let retried = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
     let file = &retried.json()["files"][0];
     assert_eq!(file["source"], "curseforge-cdn");

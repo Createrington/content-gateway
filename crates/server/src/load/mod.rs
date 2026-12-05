@@ -1,3 +1,5 @@
+mod flight;
+
 use std::{collections::HashMap, future::Future, hash::Hash, sync::Arc};
 
 use axum::{
@@ -11,11 +13,11 @@ use crate::{
     app::AppState,
     auth::Pool,
     budget::{Budget, Refusal},
-    cache::{
-        Answer, AnswerCache, CacheStatus, Entry, Finisher, LoadFailure, Outcome, Waiting, load_key,
-    },
-    upstream::{Source, UpstreamFailure},
+    cache::{CacheStatus, Entry},
+    upstream::{Answer, Source, UpstreamFailure},
 };
+
+pub use flight::{Finisher, LoadFailure, Loads, Outcome, Waiting, load_key, wait};
 
 /// What a request was given, and whether it came from the cache (`hit`), from a call (`miss`) or from an old copy
 /// that stood in for a failure (`stale`).
@@ -43,8 +45,8 @@ struct Won<I> {
 }
 
 impl<I> Won<I> {
-    fn finish(self, cache: &AnswerCache, outcome: Outcome) {
-        cache.finish(&self.load_key, self.finisher, outcome);
+    fn finish(self, loads: &Loads, outcome: Outcome) {
+        loads.finish(&self.load_key, self.finisher, outcome);
     }
 }
 
@@ -146,7 +148,7 @@ where
         let refused = match &calls {
             Some(calls) => {
                 let load_keys = missing.iter().map(|missing| missing.load_key(how.forced));
-                calls.too_large(state.cache.not_loading(load_keys)).await
+                calls.too_large(state.loads.not_loading(load_keys)).await
             }
             None => None,
         };
@@ -233,7 +235,7 @@ where
         .into_iter()
         .map(|missing| {
             let load_key = missing.load_key(forced);
-            let (waiting, finisher) = state.cache.join(&load_key);
+            let (waiting, finisher) = state.loads.join(&load_key);
             let started = finisher.is_some();
             if let Some(finisher) = finisher {
                 won.push(Won {
@@ -263,8 +265,8 @@ async fn outcome(
     key: &str,
 ) -> Result<Outcome, LoadFailure> {
     let waited = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, AnswerCache::wait(waiting)).await,
-        None => Ok(AnswerCache::wait(waiting).await),
+        Some(deadline) => tokio::time::timeout_at(deadline, wait(waiting)).await,
+        None => Ok(wait(waiting).await),
     };
     match waited {
         Ok(Some(outcome)) => Ok(outcome),
@@ -297,7 +299,7 @@ async fn run<I, V, F, Fut>(
             .get(&load.key)
             .filter(|entry| !forced && entry.is_fresh(now) && read(entry).is_some());
         match kept {
-            Some(entry) => load.finish(&state.cache, Outcome::not_called(Ok(entry))),
+            Some(entry) => load.finish(&state.loads, Outcome::not_called(Ok(entry))),
             None => missing.push(load),
         }
     }
@@ -327,7 +329,7 @@ where
     let fetch = move |won: Vec<Won<()>>| async move {
         if let Some(load) = won.into_iter().next() {
             let outcome = fetch().await;
-            load.finish(&finishing.cache, outcome);
+            load.finish(&finishing.loads, outcome);
         }
     };
     let given = many(state, vec![((), key.clone())], how, None, read, fetch).await;
@@ -438,7 +440,7 @@ async fn fetch<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, won: Vec<Wo
     if let Err(refusal) = state.budget_of(R::SOURCE).admit(&pool, calls).await {
         for load in won {
             let outcome = Outcome::not_called(Err(LoadFailure::Refused(refusal)));
-            load.finish(&state.cache, outcome);
+            load.finish(&state.loads, outcome);
         }
         return;
     }
@@ -512,7 +514,7 @@ async fn fetch_chunk<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, chunk
             }
             Err(failure) => Err(failure.clone()),
         };
-        load.finish(&state.cache, Outcome::called(loaded));
+        load.finish(&state.loads, Outcome::called(loaded));
     }
 }
 
@@ -553,7 +555,7 @@ mod tests {
             post_json(&gateway.router, "/v1/curseforge/mods", &batch),
             get(&gateway.router, "/v1/curseforge/mods/5"),
         );
-        assert_eq!(gateway.state.cache.joined(), 1);
+        assert_eq!(gateway.state.loads.joined(), 1);
         assert_eq!(refused.json()["code"], "BUDGET_SPENT");
         assert_eq!(joined.status, StatusCode::OK);
         assert_eq!(joined.header("x-cache"), Some("miss"));
@@ -576,7 +578,7 @@ mod tests {
             post_json(&gateway.router, "/v1/curseforge/mods", &batch),
             get(&gateway.router, "/v1/curseforge/mods/5"),
         );
-        assert_eq!(gateway.state.cache.joined(), 0);
+        assert_eq!(gateway.state.loads.joined(), 0);
         assert_eq!(refused.json()["code"], "REQUEST_TOO_LARGE");
         assert_eq!(single.status, StatusCode::OK);
         assert_eq!(mock.calls(), 1);
@@ -590,7 +592,7 @@ mod tests {
         let gateway = gateway(&mock);
         get(&gateway.router, "/v1/curseforge/mods/1").await;
 
-        let (waiting, finisher) = gateway.state.cache.join("mod:1");
+        let (waiting, finisher) = gateway.state.loads.join("mod:1");
         let pool = Pool {
             consumer: "app".into(),
             name: "launcher".into(),
@@ -607,7 +609,7 @@ mod tests {
         };
         run(gateway.state.clone(), won, false, row, fetch).await;
 
-        let outcome = AnswerCache::wait(waiting).await.unwrap();
+        let outcome = wait(waiting).await.unwrap();
         assert!(!outcome.called);
         assert_eq!(
             outcome.loaded.unwrap().row.clone().unwrap(),

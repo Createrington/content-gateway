@@ -544,7 +544,7 @@ async fn version_files_joins_a_lookup_of_the_same_hash_already_running() {
         })
     };
     until("version_files joining it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();

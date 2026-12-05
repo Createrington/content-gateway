@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::{LIST_FRESH_MS, ListFailure, Lists, Origin, version_order};
-use crate::{app::AppState, error::ApiError};
+use crate::{app::AppState, error::ApiError, keys};
 
 pub(super) const NEOFORGE_PATH: &str = "/api/maven/versions/releases/net/neoforged/neoforge";
 pub(super) const FORGE_PATH: &str = "/net/minecraftforge/forge/promotions_slim.json";
@@ -105,7 +105,12 @@ struct FabricGame {
 async fn neoforge(lists: &Lists) -> Result<Vec<LoaderVersion>, ListFailure> {
     let url = format!("{}{NEOFORGE_PATH}", lists.meta().neoforge);
     let listed: NeoForgeVersions = lists
-        .document("loader:neoforge", &url, Origin::NeoForge, LIST_FRESH_MS)
+        .document(
+            keys::NEOFORGE_VERSIONS,
+            &url,
+            Origin::NeoForge,
+            LIST_FRESH_MS,
+        )
         .await?;
     let mut versions: Vec<LoaderVersion> = listed
         .versions
@@ -157,7 +162,7 @@ pub(super) fn neoforge_minecraft(version: &str) -> Option<String> {
 async fn forge(lists: &Lists) -> Result<Vec<LoaderVersion>, ListFailure> {
     let url = format!("{}{FORGE_PATH}", lists.meta().forge);
     let listed: ForgePromotions = lists
-        .document("loader:forge", &url, Origin::Forge, LIST_FRESH_MS)
+        .document(keys::FORGE_VERSIONS, &url, Origin::Forge, LIST_FRESH_MS)
         .await?;
     let mut builds: BTreeMap<(&str, &str), bool> = BTreeMap::new();
     for (key, version) in &listed.promos {
@@ -187,7 +192,7 @@ async fn forge(lists: &Lists) -> Result<Vec<LoaderVersion>, ListFailure> {
 async fn fabric(lists: &Lists) -> Result<Vec<LoaderVersion>, ListFailure> {
     let url = format!("{}{FABRIC_LOADER_PATH}", lists.meta().fabric);
     let listed: Vec<FabricLoader> = lists
-        .document("loader:fabric", &url, Origin::Fabric, LIST_FRESH_MS)
+        .document(keys::FABRIC_VERSIONS, &url, Origin::Fabric, LIST_FRESH_MS)
         .await?;
     Ok(listed
         .into_iter()
@@ -203,7 +208,7 @@ async fn fabric(lists: &Lists) -> Result<Vec<LoaderVersion>, ListFailure> {
 async fn fabric_games(lists: &Lists) -> Result<BTreeSet<String>, ListFailure> {
     let url = format!("{}{FABRIC_GAME_PATH}", lists.meta().fabric);
     let listed: Vec<FabricGame> = lists
-        .document("loader:fabric:games", &url, Origin::Fabric, LIST_FRESH_MS)
+        .document(keys::FABRIC_GAMES, &url, Origin::Fabric, LIST_FRESH_MS)
         .await?;
     Ok(listed.into_iter().map(|game| game.version).collect())
 }

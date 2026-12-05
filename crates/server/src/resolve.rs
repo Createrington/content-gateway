@@ -21,14 +21,15 @@ use crate::{
     auth::Pool,
     batch::Batch,
     budget::Refusal,
-    cache::{Answer, AnswerCache, Entry, LoadFailure, Outcome, load_key},
+    cache::Entry,
     clock::{HOUR_MS, MINUTE_MS},
     error::ApiError,
     ids::{distinct, sha1_of},
-    load,
+    keys,
+    load::{self, LoadFailure, Outcome, load_key},
     modrinth::VersionFiles,
     passthrough, reply,
-    upstream::Source,
+    upstream::{Answer, Source},
 };
 
 pub const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net";
@@ -526,7 +527,7 @@ fn is_modrinth_cdn(url: &str) -> bool {
 }
 
 fn cdn_key(file_id: u64, size: u64) -> String {
-    format!("cdn:{file_id}:{size}")
+    keys::cdn(file_id, size)
 }
 
 async fn cdn_links(
@@ -552,7 +553,7 @@ async fn cdn_links(
         }
         let file_id = file.file_id;
         let load_key = load_key(key.clone(), forced);
-        let (waiting, finisher) = state.cache.join(&load_key);
+        let (waiting, finisher) = state.loads.join(&load_key);
         if let Some(finisher) = finisher {
             let (state, checked) = (state.clone(), key.clone());
             let check = async move {
@@ -576,7 +577,7 @@ async fn cdn_links(
                         })
                     }
                 };
-                state.cache.finish(&load_key, finisher, outcome);
+                state.loads.finish(&load_key, finisher, outcome);
             };
             load::spawn_load(check, checked, 1);
         }
@@ -584,7 +585,7 @@ async fn cdn_links(
     }
     let collect = async {
         for (file_id, waiting) in waits {
-            let verdict = match AnswerCache::wait(waiting).await {
+            let verdict = match load::wait(waiting).await {
                 Some(Outcome {
                     loaded: Ok(entry), ..
                 }) => CdnVerdict::kept(&entry),

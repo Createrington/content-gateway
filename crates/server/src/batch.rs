@@ -11,13 +11,14 @@ use serde_json::value::RawValue;
 use crate::{
     app::AppState,
     auth::Pool,
-    cache::{Answer, Entry},
+    cache::Entry,
     clock::{HOUR_MS, MINUTE_MS},
     error::ApiError,
     ids::distinct,
+    keys,
     load::{self, PerId},
     reply,
-    upstream::Source,
+    upstream::{Answer, Source},
 };
 
 const MOST_IDS: usize = 1000;
@@ -156,10 +157,10 @@ impl PerId for Batch {
     /// The cache key of one id, shared with `GET /mods/{id}` and `GET /mods/{modId}/files/{id}`.
     fn key(self, id: &u64) -> String {
         match self {
-            Self::Mods => format!("mod:{id}"),
-            Self::Files => format!("file:{id}"),
-            Self::Fingerprints => format!("fingerprint:{id}"),
-            Self::MinecraftFingerprints => format!("fingerprint:{MINECRAFT}:{id}"),
+            Self::Mods => keys::curseforge_mod(*id),
+            Self::Files => keys::curseforge_file(*id),
+            Self::Fingerprints => keys::fingerprint(*id),
+            Self::MinecraftFingerprints => keys::game_fingerprint(MINECRAFT, *id),
         }
     }
 

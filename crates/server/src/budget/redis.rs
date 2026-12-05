@@ -10,7 +10,9 @@ use super::{Budget, Counts, DayCounts, Limits, MAX_HISTORY_DAYS, Verdict, utc_da
 use crate::{
     auth::Pool,
     clock::{Clock, DAY_MS, MINUTE_MS},
+    keys,
     redis_store::RedisStore,
+    upstream::Source,
 };
 
 const MINUTE_KEY_TTL_MS: u64 = 2 * MINUTE_MS;
@@ -87,7 +89,7 @@ fn hold_script() -> String {
 
 pub(super) struct Shared {
     pub(super) store: Arc<RedisStore>,
-    namespace: &'static str,
+    upstream: Source,
     admit: Script,
     pub(super) hold: Script,
     flush: Script,
@@ -216,10 +218,10 @@ impl Stored {
 }
 
 impl Shared {
-    pub(super) fn new(store: Arc<RedisStore>, namespace: &'static str) -> Self {
+    pub(super) fn new(store: Arc<RedisStore>, upstream: Source) -> Self {
         Self {
             store,
-            namespace,
+            upstream,
             admit: Script::new(&admit_script()),
             hold: Script::new(&hold_script()),
             flush: Script::new(FLUSH_SCRIPT),
@@ -227,32 +229,25 @@ impl Shared {
         }
     }
 
-    fn key(&self, tail: &str) -> String {
-        if self.namespace.is_empty() {
-            self.store.key(&format!("budget:{tail}"))
-        } else {
-            self.store.key(&format!("budget:{}:{tail}", self.namespace))
-        }
-    }
-
     fn minute_key(&self, now: u64) -> String {
-        self.key(&format!("minute:{}", now / MINUTE_MS))
+        self.store
+            .key(&keys::budget_minute(self.upstream, now / MINUTE_MS))
     }
 
     pub(super) fn hold_key(&self) -> String {
-        self.key("held-until")
+        self.store.key(&keys::budget_hold(self.upstream))
     }
 
     fn day_key(&self, date: &str) -> String {
-        self.key(&format!("day:{date}"))
+        self.store.key(&keys::budget_day(self.upstream, date))
     }
 
     fn writers_key(&self) -> String {
-        self.key("writers")
+        self.store.key(&keys::budget_writers(self.upstream))
     }
 
     fn flushed_key(&self) -> String {
-        self.key("flushed")
+        self.store.key(&keys::budget_flushed(self.upstream))
     }
 
     async fn run<T, F, Fut>(&self, even_if_paused: bool, operation: F) -> Option<T>

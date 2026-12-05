@@ -11,7 +11,7 @@ use super::{
     LIST_FRESH_MS, ListFailure, Lists, Origin,
     loaders::{Loader, supported},
 };
-use crate::{app::AppState, clock::DAY_MS, error::ApiError};
+use crate::{app::AppState, clock::DAY_MS, error::ApiError, keys};
 
 pub(super) const MANIFEST_PATH: &str = "/mc/game/version_manifest_v2.json";
 const DETAILS_FRESH_MS: u64 = DAY_MS;
@@ -127,7 +127,12 @@ struct JavaVersion {
 async fn manifest(lists: &Lists) -> Result<Manifest, ListFailure> {
     let url = format!("{}{MANIFEST_PATH}", lists.meta().mojang);
     lists
-        .document("minecraft:manifest", &url, Origin::Mojang, LIST_FRESH_MS)
+        .document(
+            keys::MINECRAFT_MANIFEST,
+            &url,
+            Origin::Mojang,
+            LIST_FRESH_MS,
+        )
         .await
 }
 
@@ -236,7 +241,7 @@ pub async fn minecraft_version(
         );
         return Err(ListFailure::unreadable(Origin::Mojang).into());
     }
-    let key = format!("minecraft:version:{id}");
+    let key = keys::minecraft_version(&id);
     let details: VersionDocument = lists
         .document(&key, &version.url, Origin::Mojang, DETAILS_FRESH_MS)
         .await?;

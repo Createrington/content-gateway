@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 
 use super::{LIST_FRESH_MS, ListFailure, Lists, Origin, version_order};
-use crate::{app::AppState, error::ApiError};
+use crate::{app::AppState, error::ApiError, keys};
 
 pub(super) const JAVA_RUNTIMES_PATH: &str =
     "/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
@@ -170,7 +170,7 @@ pub async fn java_runtime(
     let lists = Lists::new(state);
     let url = format!("{}{JAVA_RUNTIMES_PATH}", lists.meta().mojang);
     let index: RuntimeIndex = lists
-        .document("minecraft:java", &url, Origin::Mojang, LIST_FRESH_MS)
+        .document(keys::MINECRAFT_JAVA, &url, Origin::Mojang, LIST_FRESH_MS)
         .await?;
     let Some(runtime) = pick(&index, &platform, &wanted) else {
         let what = match wanted {
