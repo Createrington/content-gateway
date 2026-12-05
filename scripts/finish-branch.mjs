@@ -29,6 +29,7 @@ if (branch === base || branch === "HEAD") {
   );
   process.exit(0);
 }
+
 function isAncestor(commit, of) {
   try {
     git(["merge-base", "--is-ancestor", commit, of]);
@@ -38,8 +39,7 @@ function isAncestor(commit, of) {
   }
 }
 
-// A squash merge leaves no commit of the branch in base, so compare one commit
-// holding the branch's whole change against base's patches.
+// `git cherry base branch` misses a squash of several commits: it matches commit by commit.
 function isSquashed(commit, into) {
   const forkPoint = git(["merge-base", into, commit]);
   const squashed = git([
@@ -59,7 +59,7 @@ else if (isSquashed(branch, base))
 else if (force) console.log(`${branch} is not in ${base}, deleting it anyway.`);
 else {
   fail(
-    `Kept ${branch}: its changes are not in ${base}. To delete it anyway: pnpm branch:done --force`,
+    `Kept ${branch}: ${base} holds neither its commits nor a squash of them that git can match (a squash is missed when ${base} changed the lines next to it first). To delete it anyway: pnpm branch:done --force`,
   );
 }
 gitOrFail(
