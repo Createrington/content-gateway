@@ -253,6 +253,7 @@ impl Budget {
             .collect()
     }
 }
+
 /// Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. A consumer
 /// marked as owner sees every consumer's pools; any other sees only its own, while the minute's totals cover all.
 #[utoipa::path(
