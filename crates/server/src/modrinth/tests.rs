@@ -131,6 +131,8 @@ async fn refuses_a_bad_hash_or_body() {
     for (body, code) in [
         ("{}", "INVALID_BODY"),
         ("nope", "INVALID_BODY"),
+        (r#"{"algorithm":"sha512"}"#, "INVALID_BODY"),
+        (r#"{"hashes":"abc","algorithm":"sha512"}"#, "INVALID_BODY"),
         (r#"{"hashes":[]}"#, "INVALID_BODY"),
         (many.as_str(), "INVALID_BODY"),
         (r#"{"hashes":["abc"]}"#, "INVALID_HASH"),
