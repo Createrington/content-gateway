@@ -1,7 +1,6 @@
+import { ContentGatewayError } from "./errors.js";
 import type {
-  ApiError,
   BudgetSnapshot,
-  ErrorCode,
   Health,
   JavaRuntime,
   Loader,
@@ -13,6 +12,30 @@ import type {
   VersionFilesRequest,
   paths,
 } from "./gateway.js";
+import type { BudgetedOptions, Query, RequestOptions } from "./options.js";
+import type {
+  Call,
+  Method,
+  Operation,
+  RouteCall,
+  RouteAnswer,
+  RouteMethod,
+  RouteQuery,
+} from "./routes.js";
+import {
+  asApiError,
+  attemptSignal,
+  fillPath,
+  followSignal,
+  isCacheStatus,
+  isObject,
+  queryString,
+  readBody,
+  retryAfterMs,
+  signalOf,
+  sleep,
+  type CacheStatus,
+} from "./transport.js";
 
 /** How long one request to the gateway may take, above the 12 s its version routes wait at most and the 10 s it gives an upstream. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
@@ -22,7 +45,6 @@ export const RESOLVE_TIMEOUT_MS = 60_000;
 
 const CACHE_HEADER = "x-cache";
 const POOL_HEADER = "x-budget-pool";
-const CACHE_STATUSES = ["hit", "miss", "stale"] as const;
 const UNAUTHENTICATED: keyof paths = "/v1/healthz";
 
 export interface ContentGatewayOptions {
@@ -36,27 +58,6 @@ export interface ContentGatewayOptions {
   timeoutMs?: number;
   /** The `fetch` to send with. Node's own by default, which keeps connections to the gateway open. */
   fetch?: typeof globalThis.fetch;
-}
-
-/** Query parameters as an object; `null` and `undefined` values are left out. */
-export type Query =
-  | URLSearchParams
-  | Record<string, string | number | boolean | null | undefined>;
-
-/** What every call takes. */
-export interface RequestOptions {
-  /** Aborts the call, the wait for a refusal to end included. */
-  signal?: AbortSignal;
-}
-
-/** What a call that draws from the budget takes. */
-export interface BudgetedOptions extends RequestOptions {
-  /** The pool this call draws from instead of the client's. */
-  pool?: string;
-  /** Ask the upstream again instead of answering from the cache (`Cache-Control: no-cache`). */
-  fresh?: boolean;
-  /** How long to wait out the gateway's refusals, in milliseconds, for background callers. */
-  waitUpToMs?: number;
 }
 
 /** What a passthrough call takes besides its method and body. */
@@ -77,52 +78,6 @@ export type CurseForgeRequest = PassthroughRequest;
 
 /** A Modrinth call's options: the calls draw from the pool's Modrinth budget. */
 export type ModrinthRequest = PassthroughRequest;
-
-type Method = "get" | "post";
-
-type Operation<P extends keyof paths, M extends Method> = Extract<
-  paths[P][M],
-  { responses: unknown }
->;
-
-type RouteMethod<P extends keyof paths> = {
-  [M in Method]: [Operation<P, M>] extends [never] ? never : M;
-}[Method];
-
-type RouteQuery<P extends keyof paths, M extends RouteMethod<P>> =
-  Operation<P, M> extends { parameters: { query?: infer Q } }
-    ? NonNullable<Q>
-    : never;
-
-type RouteAnswer<O> = O extends {
-  responses: { 200: { content: { "application/json": infer A } } };
-}
-  ? A
-  : never;
-
-type RouteCall<O> = (O extends {
-  parameters: { path: infer T extends Record<string, string> };
-}
-  ? { params: T }
-  : { params?: never }) &
-  (O extends { parameters: { query: infer Q extends Query } }
-    ? { query: Q }
-    : {
-        query?: O extends { parameters: { query?: infer Q extends Query } }
-          ? Q
-          : never;
-      }) &
-  (O extends { requestBody: { content: { "application/json": infer B } } }
-    ? { body: B }
-    : { body?: never }) &
-  BudgetedOptions & { timeoutMs?: number };
-
-interface Call extends BudgetedOptions {
-  params?: Record<string, string>;
-  query?: Query;
-  body?: unknown;
-  timeoutMs?: number;
-}
 
 /** What `resolve()` asks for. */
 export interface ResolveOptions
@@ -165,9 +120,6 @@ export type JavaRuntimeOptions = (
 ) &
   RequestOptions;
 
-/** How the gateway answered a passthrough call, from `X-Cache`. */
-export type CacheStatus = (typeof CACHE_STATUSES)[number];
-
 /** What an upstream (CurseForge or Modrinth) answered through the gateway. */
 export interface PassthroughAnswer {
   /** The upstream's status, as it came. */
@@ -181,41 +133,6 @@ export interface PassthroughAnswer {
 }
 
 export type CurseForgeAnswer = PassthroughAnswer;
-
-/**
- * An answer that is not the one asked for: the gateway's own error, or, from the gateway's own routes, anything
- * but its JSON (an upstream's failure passed on by `resolve()`, a page from something else at the base URL).
- * `code` is `null` unless it was the gateway's JSON error.
- */
-export class ContentGatewayError extends Error {
-  readonly status: number;
-  readonly code: ErrorCode | null;
-  readonly pool: string | null;
-  /** When the next call can go out, on a refused call: the body's `retryAfterMs`, else `Retry-After`. */
-  readonly retryAfterMs: number | null;
-  /** The answer's body parsed as JSON, the text when it is not JSON, or `null` when there was none. */
-  readonly body: unknown;
-  /** The answer's headers. */
-  readonly headers: Headers;
-
-  constructor(
-    status: number,
-    error: ApiError | null,
-    fallback: string,
-    retryAfterMs: number | null = null,
-    body: unknown = null,
-    headers: Headers = new Headers(),
-  ) {
-    super(error?.message ?? fallback);
-    this.name = "ContentGatewayError";
-    this.status = status;
-    this.code = error?.code ?? null;
-    this.pool = error?.pool ?? null;
-    this.retryAfterMs = error?.retryAfterMs ?? retryAfterMs;
-    this.body = body;
-    this.headers = headers;
-  }
-}
 
 interface Sent {
   response: Response;
@@ -505,130 +422,4 @@ export class ContentGateway {
       caller.stop();
     }
   }
-}
-
-function signalOf(
-  options: RequestOptions | AbortSignal,
-): AbortSignal | undefined {
-  return "aborted" in options ? options : options.signal;
-}
-
-function followSignal(signal: AbortSignal | undefined): {
-  signal: AbortSignal | undefined;
-  stop: () => void;
-} {
-  if (signal === undefined || signal instanceof AbortSignal) {
-    return { signal, stop: () => {} };
-  }
-  const foreign: EventTarget & Pick<AbortSignal, "aborted" | "reason"> = signal;
-  const controller = new AbortController();
-  const abort = (): void => controller.abort(foreign.reason);
-  if (foreign.aborted) abort();
-  else foreign.addEventListener("abort", abort, { once: true });
-  return {
-    signal: controller.signal,
-    stop: () => foreign.removeEventListener("abort", abort),
-  };
-}
-
-function fillPath(
-  route: string,
-  params: Record<string, string> | undefined,
-): string {
-  return route.replace(/\{(\w+)\}/g, (_, name: string) => {
-    const value = params?.[name];
-    if (value === undefined) {
-      throw new TypeError(`no value for {${name}} in ${route}`);
-    }
-    return encodeURIComponent(value);
-  });
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isCacheStatus(value: string | null): value is CacheStatus {
-  return (CACHE_STATUSES as readonly string[]).includes(value ?? "");
-}
-
-function queryString(query: Query | undefined): string {
-  if (query === undefined) return "";
-  let parameters: URLSearchParams;
-  if (query instanceof URLSearchParams) {
-    parameters = query;
-  } else {
-    parameters = new URLSearchParams();
-    for (const [name, value] of Object.entries(query)) {
-      if (value !== undefined && value !== null) {
-        parameters.set(name, String(value));
-      }
-    }
-  }
-  const encoded = parameters.toString();
-  return encoded === "" ? "" : `?${encoded}`;
-}
-
-function attemptSignal(
-  timeoutMs: number,
-  signal: AbortSignal | undefined,
-): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal === undefined ? timeout : AbortSignal.any([timeout, signal]);
-}
-
-async function readBody(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text === "") return null;
-  const type = response.headers.get("content-type") ?? "";
-  if (!/\bjson\b/i.test(type)) return text;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return text;
-  }
-}
-
-function asApiError(body: unknown): ApiError | null {
-  if (!isObject(body)) return null;
-  const { code, message } = body;
-  if (typeof code !== "string" || typeof message !== "string") return null;
-  const error: ApiError = { code, message };
-  if (typeof body.pool === "string") error.pool = body.pool;
-  if (
-    typeof body.retryAfterMs === "number" &&
-    Number.isFinite(body.retryAfterMs)
-  )
-    error.retryAfterMs = Math.ceil(body.retryAfterMs);
-  return error;
-}
-
-function retryAfterMs(
-  response: Response,
-  error: ApiError | null,
-): number | null {
-  if (typeof error?.retryAfterMs === "number") return error.retryAfterMs;
-  const header = response.headers.get("retry-after");
-  if (header !== null && /^\d+$/.test(header.trim())) {
-    return Number(header.trim()) * 1000;
-  }
-  return null;
-}
-
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
