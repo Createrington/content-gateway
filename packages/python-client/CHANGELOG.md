@@ -6,6 +6,8 @@
 
 The timeout's documentation names the gateway's real limits: 12 s in all for its version routes, 10 s for CurseForge and Modrinth, 40 s for `resolve`.
 
+The generated `TypedDict`s mark the keys the gateway always sends as required (`fileName: str | None` instead of `NotRequired[str | None]` on `ResolvedFile`, and the same on `Health`, `JavaRuntime`, `LoaderVersions`, `LoaderVersion`, `MinecraftVersionDetails`, `UpstreamBudget.heldUntil` and `PoolSnapshot.limitPerMinute`). `ApiError`'s `pool` and `retryAfterMs` are `NotRequired` and never `None`, as the gateway sends them.
+
 ## 0.3.0
 
 `ContentGatewayError.retry_after` gives `retry_after_ms` in seconds, the unit of `timeout` and `wait_up_to`.

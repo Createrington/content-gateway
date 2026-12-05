@@ -120,6 +120,7 @@ const minecraftVersion = {
   type: "release",
   releaseTime: "2024-08-08T00:00:00Z",
   javaMajor: 21,
+  javaComponent: "java-runtime-delta",
 } satisfies MinecraftVersionDetails;
 
 const loaderVersions = {

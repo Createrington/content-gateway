@@ -51,8 +51,8 @@ FileSource: TypeAlias = Literal["curseforge", "modrinth", "curseforge-cdn"]
 
 
 class Health(TypedDict):
-    builtAt: NotRequired[str | None]
-    commit: NotRequired[str | None]
+    builtAt: str | None
+    commit: str | None
     status: str
     version: str
 
@@ -66,7 +66,7 @@ Loader: TypeAlias = Literal["neoforge", "forge", "fabric"]
 
 
 class LoaderVersion(TypedDict):
-    minecraft: NotRequired[str | None]
+    minecraft: str | None
     recommended: bool
     stable: bool
     version: str
@@ -74,13 +74,13 @@ class LoaderVersion(TypedDict):
 
 class LoaderVersions(TypedDict):
     loader: Loader
-    minecraft: NotRequired[str | None]
+    minecraft: str | None
     versions: list[LoaderVersion]
 
 
 class PoolSnapshot(TypedDict):
     consumer: str
-    limitPerMinute: NotRequired[int | None]
+    limitPerMinute: int | None
     pool: str
     used: int
     withheld: int
@@ -93,12 +93,12 @@ class ResolveRequest(TypedDict):
 
 class ResolvedFile(TypedDict):
     fileId: int
-    fileName: NotRequired[str | None]
+    fileName: str | None
     retry: bool
-    sha1: NotRequired[str | None]
-    size: NotRequired[int | None]
-    source: NotRequired[FileSource | None]
-    url: NotRequired[str | None]
+    sha1: str | None
+    size: int | None
+    source: FileSource | None
+    url: str | None
 
 
 class RuntimeManifest(TypedDict):
@@ -112,7 +112,7 @@ Source: TypeAlias = Literal["redis", "memory", "unavailable"]
 
 class UpstreamBudget(TypedDict):
     days: list[DaySnapshot]
-    heldUntil: NotRequired[str | None]
+    heldUntil: str | None
     limitPerMinute: int
     pools: list[PoolSnapshot]
     resetsAt: str
@@ -134,8 +134,8 @@ VersionType: TypeAlias = Literal["release", "snapshot", "old_beta", "old_alpha"]
 class ApiError(TypedDict):
     code: ErrorCode
     message: str
-    pool: NotRequired[str | None]
-    retryAfterMs: NotRequired[int | None]
+    pool: NotRequired[str]
+    retryAfterMs: NotRequired[int]
 
 
 class BudgetSnapshot(TypedDict):
@@ -150,7 +150,7 @@ class JavaRuntime(TypedDict):
     major: int
     manifest: RuntimeManifest
     platform: str
-    released: NotRequired[str | None]
+    released: str | None
     version: str
 
 
@@ -162,8 +162,8 @@ class MinecraftVersion(TypedDict):
 
 class MinecraftVersionDetails(TypedDict):
     id: str
-    javaComponent: NotRequired[str | None]
-    javaMajor: NotRequired[int | None]
+    javaComponent: str | None
+    javaMajor: int | None
     releaseTime: str
     type: VersionType
 

@@ -434,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_config_gives_each_client_its_address_key_and_user_agent_and_sets_the_budgets() {
-        let mock = Mock::start(Duration::ZERO, |_, seen| {
+        let mock = Mock::start(|_, seen| {
             match (seen.method.as_str(), seen.uri.as_str()) {
                 ("POST", "/curseforge/mods/files") => reply(
                     200,

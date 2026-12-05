@@ -38,6 +38,7 @@ pub struct JavaRuntime {
     /// The Java version Mojang lists, such as `21.0.7` or `8u202`.
     version: String,
     /// When Mojang released this build of the runtime, ISO 8601, or null when Mojang does not say.
+    #[schema(required)]
     released: Option<String>,
     manifest: RuntimeManifest,
 }

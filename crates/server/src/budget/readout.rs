@@ -71,6 +71,7 @@ pub struct UpstreamBudget {
     pub resets_at: String,
     /// Until when the upstream's 429 holds every call off, ISO 8601, or null while no hold is on.
     #[schema(format = DateTime)]
+    #[schema(required)]
     pub held_until: Option<String>,
     /// Every pool of every consumer this minute, or only the caller's own when it is not an owner.
     pub pools: Vec<PoolSnapshot>,
@@ -100,6 +101,7 @@ pub struct PoolSnapshot {
     pub withheld: u32,
     /// The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make
     /// all of them.
+    #[schema(required)]
     pub limit_per_minute: Option<u32>,
 }
 

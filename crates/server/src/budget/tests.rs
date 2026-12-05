@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     clock::TestClock,
-    test_support::{NOV_3_2026_20H, TestRedis, unreachable_redis_on},
+    test_support::{NOV_3_2026_20H, TestRedis, unreachable_redis_on, until_async},
 };
 
 fn pool(consumer: &str, name: &str) -> Pool {
@@ -1054,20 +1054,17 @@ async fn counts_reach_redis_without_waiting_for_the_exit() {
     for _ in 0..50 {
         counting.record_hit(&pool("app", "app"));
     }
-    let mut hits = 0;
-    for _ in 0..5_000 {
-        hits = reading
+    let reading = &reading;
+    until_async("50 hits in Redis", || async move {
+        reading
             .snapshot()
             .await
             .days
             .first()
-            .map_or(0, |day| day.pools[0].counts.hits);
-        if hits == 50 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-    assert_eq!(hits, 50);
+            .map_or(0, |day| day.pools[0].counts.hits)
+            == 50
+    })
+    .await;
     redis.forget().await;
 }
 

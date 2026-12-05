@@ -56,36 +56,23 @@ fn sha1_query(query: Option<&str>) -> bool {
     }
 }
 
-fn sha1_body(body: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct Algorithm {
-        algorithm: Option<String>,
-    }
-    serde_json::from_slice::<Algorithm>(body).map_or(true, |asked| {
-        asked
-            .algorithm
-            .is_none_or(|algorithm| algorithm.eq_ignore_ascii_case("sha1"))
-    })
-}
-
 /// The body of `POST /v1/modrinth/version_files`.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct VersionFilesRequest {
     /// SHA-1 hashes of the wanted files, 40 hex digits each, up to 1000.
     #[schema(example = json!(["3e1dd9fb5ea2f0dd4ffcc2b1a7d0bb1a1a9d6a8e"]))]
     hashes: Vec<String>,
-    /// `sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
-    #[serde(default = "sha1")]
-    #[schema(example = "sha1")]
-    #[expect(
-        dead_code,
-        reason = "documents the body; `sha1_body` reads the algorithm"
-    )]
-    algorithm: String,
+    /// `sha1` (the default), kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
+    #[schema(example = "sha1", nullable = false)]
+    algorithm: Option<String>,
 }
 
-fn sha1() -> String {
-    "sha1".to_owned()
+impl VersionFilesRequest {
+    fn sha1(&self) -> bool {
+        self.algorithm
+            .as_deref()
+            .is_none_or(|algorithm| algorithm.eq_ignore_ascii_case("sha1"))
+    }
 }
 
 /// Modrinth's version of the file with each lowercase SHA-1, kept per hash and asked for with `POST version_files`.
@@ -144,10 +131,19 @@ impl Routes for Api {
     ) -> Option<Response> {
         let (pool, forced) = (request.pool.clone(), request.forced());
         match (request.method.clone(), segments) {
-            (Method::POST, ["version_files"])
-                if !request.has_query() && sha1_body(&request.body) =>
-            {
-                Some(version_files(state.clone(), pool, &request.body, forced).await)
+            (Method::POST, ["version_files"]) if !request.has_query() => {
+                match serde_json::from_slice::<VersionFilesRequest>(&request.body) {
+                    Ok(asked) if asked.sha1() => {
+                        Some(version_files(state.clone(), pool, asked.hashes, forced).await)
+                    }
+                    Ok(_) => None,
+                    Err(_) => Some(
+                        ApiError::invalid_body(
+                            "a JSON object with `hashes`, a list of SHA-1 hashes",
+                        )
+                        .into_response(),
+                    ),
+                }
             }
             (Method::GET, ["version_file", hash]) if sha1_query(request.query()) => {
                 Some(version_file(state.clone(), pool, hash, forced).await)
@@ -252,16 +248,16 @@ async fn version_file(state: Arc<AppState>, pool: Pool, hash: &str, forced: bool
     }
 }
 
-async fn version_files(state: Arc<AppState>, pool: Pool, body: &[u8], forced: bool) -> Response {
-    let Ok(request) = serde_json::from_slice::<VersionFilesRequest>(body) else {
-        return ApiError::invalid_body("a JSON object with `hashes`, a list of SHA-1 hashes")
-            .into_response();
-    };
-    if request.hashes.is_empty() {
+async fn version_files(
+    state: Arc<AppState>,
+    pool: Pool,
+    hashes: Vec<String>,
+    forced: bool,
+) -> Response {
+    if hashes.is_empty() {
         return ApiError::invalid_body("`hashes` must list at least one SHA-1").into_response();
     }
-    let Some(hashes) = request
-        .hashes
+    let Some(hashes) = hashes
         .iter()
         .map(|hash| sha1_of(hash))
         .collect::<Option<Vec<String>>>()

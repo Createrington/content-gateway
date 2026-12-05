@@ -13,8 +13,10 @@ pub struct Health {
     #[schema(example = "0.1.0")]
     version: &'static str,
     /// The commit the binary was built from, when the build said.
+    #[schema(required)]
     commit: Option<&'static str>,
     /// When the binary was built, ISO 8601 in UTC, when the build said.
+    #[schema(required)]
     built_at: Option<&'static str>,
 }
 

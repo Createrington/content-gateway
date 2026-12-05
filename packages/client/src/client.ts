@@ -567,13 +567,11 @@ function asApiError(body: unknown): ApiError | null {
   if (!isObject(body)) return null;
   const { code, message } = body;
   if (typeof code !== "string" || typeof message !== "string") return null;
-  return {
-    code,
-    message,
-    pool: typeof body.pool === "string" ? body.pool : null,
-    retryAfterMs:
-      typeof body.retryAfterMs === "number" ? body.retryAfterMs : null,
-  };
+  const error: ApiError = { code, message };
+  if (typeof body.pool === "string") error.pool = body.pool;
+  if (typeof body.retryAfterMs === "number")
+    error.retryAfterMs = body.retryAfterMs;
+  return error;
 }
 
 function retryAfterMs(

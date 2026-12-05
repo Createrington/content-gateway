@@ -340,7 +340,7 @@ impl AnswerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestRedis, unreachable_redis, until};
+    use crate::test_support::{TestRedis, unreachable_redis, until, until_async};
 
     fn entry(body: &'static str) -> Arc<Entry> {
         Arc::new(Entry::new(
@@ -356,22 +356,21 @@ mod tests {
 
     async fn until_written(store: &Arc<RedisStore>, key: &str) {
         let key = store.key(&keys::stored(key));
-        for _ in 0..500 {
+        until_async(&format!("{key} in Redis"), || {
             let key = key.clone();
-            let written = store
-                .run(|mut connection| async move {
-                    redis::cmd("EXISTS")
-                        .arg(key)
-                        .query_async::<bool>(&mut connection)
-                        .await
-                })
-                .await;
-            if written == Some(true) {
-                return;
+            async move {
+                store
+                    .run(|mut connection| async move {
+                        redis::cmd("EXISTS")
+                            .arg(key)
+                            .query_async::<bool>(&mut connection)
+                            .await
+                    })
+                    .await
+                    == Some(true)
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("waited 5 s for {key} in Redis");
+        })
+        .await;
     }
 
     #[test]
