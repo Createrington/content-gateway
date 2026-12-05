@@ -54,31 +54,31 @@ impl<'de> Deserialize<'de> for Loader {
 #[into_params(parameter_in = Query)]
 pub struct LoaderQuery {
     /// Only the builds for this Minecraft version, such as `1.21.1`.
-    pub minecraft: Option<String>,
+    minecraft: Option<String>,
 }
 
 /// What `GET /v1/minecraft/loaders/{loader}/versions` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct LoaderVersions {
-    pub loader: Loader,
+    loader: Loader,
     /// The Minecraft version the list was narrowed to, or null for every build.
-    pub minecraft: Option<String>,
+    minecraft: Option<String>,
     /// Newest first.
-    pub versions: Vec<LoaderVersion>,
+    versions: Vec<LoaderVersion>,
 }
 
 /// One build of a loader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct LoaderVersion {
     /// Such as `21.1.57` (NeoForge), `52.0.1` (Forge) or `0.16.5` (Fabric).
-    pub version: String,
+    version: String,
     /// The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,
     /// and for a NeoForge build whose own version does not name one.
-    pub minecraft: Option<String>,
+    minecraft: Option<String>,
     /// False for a beta or pre-release build.
-    pub stable: bool,
+    stable: bool,
     /// True for the build its maintainers recommend for the Minecraft version, where they say.
-    pub recommended: bool,
+    recommended: bool,
 }
 
 #[derive(Deserialize)]

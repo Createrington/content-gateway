@@ -19,7 +19,6 @@ fn is_id(segment: &str) -> bool {
     !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The cache table of the CurseForge routes.
 fn freshness(segments: &[&str]) -> Option<Freshness> {
     match segments {
         ["mods", "search"] => fresh(5 * MINUTE_MS, None),
@@ -44,7 +43,6 @@ fn freshness(segments: &[&str]) -> Option<Freshness> {
     }
 }
 
-/// A single-id route whose answer is one row of a batch, kept under the batch's key for the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Share {
     Mod(u64),

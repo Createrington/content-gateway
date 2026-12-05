@@ -41,12 +41,12 @@ const MOST_FILES: usize = 1000;
 pub struct ResolveRequest {
     /// CurseForge file ids, up to 1000.
     #[schema(example = json!([4567890, 4567891]))]
-    pub file_ids: Vec<u64>,
+    file_ids: Vec<u64>,
     /// Whether a file's built address on CurseForge's CDN may be checked and given when neither CurseForge nor
     /// Modrinth has a link. On unless set to false.
     #[serde(default = "yes")]
     #[schema(default = true)]
-    pub cdn: bool,
+    cdn: bool,
 }
 
 fn yes() -> bool {
@@ -66,27 +66,27 @@ pub enum FileSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedFile {
-    pub file_id: u64,
+    file_id: u64,
     /// Where `url` comes from, or null when no source has the file.
-    pub source: Option<FileSource>,
+    source: Option<FileSource>,
     /// The address to download the file from, or null when no source has it.
-    pub url: Option<String>,
+    url: Option<String>,
     /// The file's SHA-1 as CurseForge lists it, null when CurseForge does not know the file.
     pub sha1: Option<String>,
     /// The file's name as CurseForge lists it, null when CurseForge does not know the file.
-    pub file_name: Option<String>,
+    file_name: Option<String>,
     /// The file's size in bytes as CurseForge lists it, null when CurseForge does not know the file.
-    pub size: Option<u64>,
+    size: Option<u64>,
     /// True when a source could not be asked for the file, so that a null `source` is worth asking again later
     /// rather than remembering.
-    pub retry: bool,
+    retry: bool,
 }
 
 /// What `POST /v1/resolve` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Resolved {
     /// One entry per file id asked for, in the order asked, each id once.
-    pub files: Vec<ResolvedFile>,
+    files: Vec<ResolvedFile>,
 }
 
 #[derive(Deserialize)]

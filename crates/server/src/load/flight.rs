@@ -36,8 +36,8 @@ impl Outcome {
     }
 }
 
-pub type Waiting = watch::Receiver<Option<Outcome>>;
-pub type Finisher = watch::Sender<Option<Outcome>>;
+pub(super) type Waiting = watch::Receiver<Option<Outcome>>;
+pub(super) type Finisher = watch::Sender<Option<Outcome>>;
 
 /// Why a load gave no answer to keep. `Answered` is an answer that is not kept, such as a 5xx, passed on as it came.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

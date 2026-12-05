@@ -30,7 +30,6 @@ const MOST_HASHES: usize = 1000;
 const FOUND_MS: u64 = HOUR_MS;
 const NOT_FOUND_MS: u64 = 10 * MINUTE_MS;
 
-/// The cache table of the Modrinth routes.
 fn freshness(segments: &[&str]) -> Option<Freshness> {
     match segments {
         ["search"] => fresh(5 * MINUTE_MS, None),
@@ -48,7 +47,6 @@ fn freshness(segments: &[&str]) -> Option<Freshness> {
     }
 }
 
-/// Whether a `version_file/{hash}` query asks for SHA-1, which is the lookup the gateway keeps per hash.
 fn sha1_query(query: Option<&str>) -> bool {
     match query.filter(|query| !query.is_empty()) {
         None => true,
@@ -58,7 +56,6 @@ fn sha1_query(query: Option<&str>) -> bool {
     }
 }
 
-/// Whether a `version_files` body asks for SHA-1 (or nothing), the lookup kept per hash.
 fn sha1_body(body: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Algorithm {
@@ -76,7 +73,7 @@ fn sha1_body(body: &[u8]) -> bool {
 pub struct VersionFilesRequest {
     /// SHA-1 hashes of the wanted files, 40 hex digits each, up to 1000.
     #[schema(example = json!(["3e1dd9fb5ea2f0dd4ffcc2b1a7d0bb1a1a9d6a8e"]))]
-    pub hashes: Vec<String>,
+    hashes: Vec<String>,
     /// `sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
     #[serde(default = "sha1")]
     #[schema(example = "sha1")]
@@ -84,7 +81,7 @@ pub struct VersionFilesRequest {
         dead_code,
         reason = "documents the body; `sha1_body` reads the algorithm"
     )]
-    pub algorithm: String,
+    algorithm: String,
 }
 
 fn sha1() -> String {
@@ -241,7 +238,6 @@ pub async fn passthrough_post(
     passthrough::answer::<Api>(state, request).await
 }
 
-/// The answer to `GET version_file/{hash}` from the per-hash cache.
 async fn version_file(state: Arc<AppState>, pool: Pool, hash: &str, forced: bool) -> Response {
     let Some(hash) = sha1_of(hash) else {
         return ApiError::invalid_hash().into_response();
@@ -256,7 +252,6 @@ async fn version_file(state: Arc<AppState>, pool: Pool, hash: &str, forced: bool
     }
 }
 
-/// The answer to `POST version_files` from the per-hash cache: the versions found, keyed by lowercase hash.
 async fn version_files(state: Arc<AppState>, pool: Pool, body: &[u8], forced: bool) -> Response {
     let Ok(request) = serde_json::from_slice::<VersionFilesRequest>(body) else {
         return ApiError::invalid_body("a JSON object with `hashes`, a list of SHA-1 hashes")

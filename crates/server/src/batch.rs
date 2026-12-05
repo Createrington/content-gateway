@@ -154,7 +154,6 @@ impl PerId for Batch {
     const PER_CALL: usize = 100;
     const KNOWS_NONE_AS_404: bool = true;
 
-    /// The cache key of one id, shared with `GET /mods/{id}` and `GET /mods/{modId}/files/{id}`.
     fn key(self, id: &u64) -> String {
         match self {
             Self::Mods => keys::curseforge_mod(*id),

@@ -17,7 +17,8 @@ use crate::{
     upstream::{Answer, Source, UpstreamFailure},
 };
 
-pub use flight::{Finisher, LoadFailure, Loads, Outcome, Waiting, load_key, wait};
+use flight::{Finisher, Waiting};
+pub use flight::{LoadFailure, Loads, Outcome, load_key, wait};
 
 /// What a request was given, and whether it came from the cache (`hit`), from a call (`miss`) or from an old copy
 /// that stood in for a failure (`stale`).
@@ -312,7 +313,13 @@ where
             Err(failure) => Err(failure),
         };
         let failure = match loaded.and_then(|entry| {
-            read(&entry).ok_or(LoadFailure::Upstream(UpstreamFailure::Unreadable))
+            read(&entry).ok_or_else(|| {
+                tracing::warn!(
+                    key = %missing.key,
+                    "a load answered something the request cannot read"
+                );
+                LoadFailure::Upstream(UpstreamFailure::Unreadable)
+            })
         }) {
             Ok(value) => {
                 values[missing.at] = Some(Ok(value));
@@ -413,23 +420,20 @@ where
             load.finish(&finishing.loads, outcome);
         }
     };
-    let given = many(state, vec![((), key.clone())], how, None, read, fetch).await;
     let Given {
         value,
         cache,
         called,
-    } = given;
-    match value.into_iter().next() {
-        Some((_, value)) => Ok(Given {
-            value: value?,
-            cache,
-            called,
-        }),
-        None => {
-            tracing::warn!(%key, "a load ended without an answer for its own key");
-            Err(LoadFailure::Lost)
-        }
-    }
+    } = many(state, vec![((), key)], how, None, read, fetch).await;
+    let value = value
+        .into_iter()
+        .next()
+        .map_or(Err(LoadFailure::Lost), |(_, value)| value)?;
+    Ok(Given {
+        value,
+        cache,
+        called,
+    })
 }
 
 /// A route kept per id: the ids not kept are asked for `PER_CALL` at a time, and each gets an entry of its own.
