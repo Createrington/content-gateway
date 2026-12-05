@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.1.9 (2026-12-05)
+
+- [change] BREAKING: Show a consumer from `CONTENT_GATEWAY_CONSUMERS` only its own pools in `GET /v1/budget` unless it has `"owner": true`. Action needed: add `"owner": true` to every consumer that reads all pools' budgets
+- [add] Allow a pool in `CONTENT_GATEWAY_CONSUMERS` to be written as `{ "name", "share" }` to cap it at that percent of each upstream's minute, shown as `limitPerMinute` in `GET /v1/budget`
+- [fix] Fix daily counts in `GET /v1/budget` counted twice when a Redis write's answer was lost, and calls made while Redis was paused missing from the minute's counts
+- [fix] Fix a request that waited on another request's batch being refused by that request's budget, or calling CurseForge again after the batch failed
+- [fix] Fix CurseForge cache misses for a query percent-encoded another way and for a single file that `POST mods/files` already fetched
+- [fix] Stop giving a cached 404 as a stale answer once it is no longer fresh
+- [fix] Fix the answer cache growing past its memory limit, and an older entry read back from Redis replacing a newer one
+- [fix] Fix `POST /v1/resolve` handing out empty CurseForge links and mishandling unreadable file rows, partial Modrinth failures and CDN answers without a size
+- [fix] Check at most 8 CDN addresses at once across all `POST /v1/resolve` requests, instead of 8 per request
+- [fix] Fix NeoForge builds listed out of order, with betas above their release and builds for snapshots under the wrong Minecraft version
+- [fix] Answer a `HEAD` on `/v1/curseforge/*` and `/v1/modrinth/*` like a `GET`, from the cache
+- [fix] Stop at startup on an empty `CONTENT_GATEWAY_CONSUMERS` list or a `CURSEFORGE_API_KEY` that is not printable ASCII, instead of failing every request
+- [fix] Answer `GET /v1/budget` with a `days` too large to count with the days kept instead of `400 INVALID_DAYS`
+- [change] Answer `413 REQUEST_TOO_LARGE` from `POST /v1/resolve` when its files need more Modrinth calls than a minute allows
+- [change] Answer every `/v1/minecraft/*` route within 12 s, from an old copy or else with `504 UPSTREAM_TIMEOUT`, and fetch the lists it needs at once
+- [change] Let open requests finish for up to 45 s at shutdown instead of 5 s. Action needed: give a runner other than the bundled `compose.yaml` a stop timeout above 45 s, such as `docker stop -t 60`
+- [change] Run a build of the checkout with `compose.build.yaml` as `content-gateway:local`; `compose.yaml` alone no longer builds and always runs the release image
+- [change] Mark the fields the gateway always sends as required in `openapi.json`
+- [security] Pass an upstream's redirect back instead of following it, so the CurseForge key never goes to another host
+- [refactor] Split the server's cache, loader, budget, passthrough and resolve into smaller modules
+- [chore] Pin the Dockerfile's and compose's images by digest, run CI on pull requests only, and roll a deploy back when it is cancelled
+
 ## v0.1.8 (2026-11-16)
 
 - [add] Answer a path none of the gateway's routes serves with the JSON error `404 UNKNOWN_ROUTE` instead of an empty 404
