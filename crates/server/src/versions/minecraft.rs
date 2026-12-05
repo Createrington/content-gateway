@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use super::{
-    LIST_FRESH_MS, ListFailure, Origin, document,
+    LIST_FRESH_MS, ListFailure, Lists, Origin,
     loaders::{Loader, supported},
 };
-use crate::{app::AppState, clock::DAY_MS, error::ApiError};
+use crate::{app::AppState, clock::DAY_MS, error::ApiError, keys};
 
 pub(super) const MANIFEST_PATH: &str = "/mc/game/version_manifest_v2.json";
 const DETAILS_FRESH_MS: u64 = DAY_MS;
@@ -42,24 +42,24 @@ pub enum VersionFilter {
 pub struct VersionsQuery {
     /// `release` (the default), `snapshot` (snapshots only) or `all` (every kind, old betas and alphas included).
     #[serde(rename = "type")]
-    pub kind: Option<VersionFilter>,
+    kind: Option<VersionFilter>,
     /// Only the versions this loader has at least one build for.
-    pub loader: Option<Loader>,
+    loader: Option<Loader>,
 }
 
 /// What `GET /v1/minecraft/versions` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct MinecraftVersions {
-    pub latest: Latest,
+    latest: Latest,
     /// Newest first, as Mojang lists them.
-    pub versions: Vec<MinecraftVersion>,
+    versions: Vec<MinecraftVersion>,
 }
 
 /// The newest release and snapshot Mojang names, whatever the filter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Latest {
-    pub release: String,
-    pub snapshot: String,
+    release: String,
+    snapshot: String,
 }
 
 /// One Minecraft version as Mojang's manifest lists it.
@@ -67,25 +67,27 @@ pub struct Latest {
 #[serde(rename_all = "camelCase")]
 pub struct MinecraftVersion {
     /// Such as `1.21.1` or `24w33a`.
-    pub id: String,
+    id: String,
     #[serde(rename = "type")]
-    pub kind: VersionType,
+    kind: VersionType,
     /// ISO 8601.
-    pub release_time: String,
+    release_time: String,
 }
 
 /// What `GET /v1/minecraft/versions/{id}` answers: the version and the Java it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MinecraftVersionDetails {
-    pub id: String,
+    id: String,
     #[serde(rename = "type")]
-    pub kind: VersionType,
-    pub release_time: String,
+    kind: VersionType,
+    release_time: String,
     /// The major version of the Java the version runs on, such as 21, or null when Mojang does not say.
-    pub java_major: Option<u32>,
+    #[schema(required)]
+    java_major: Option<u32>,
     /// Mojang's runtime for it, such as `java-runtime-delta`, the `component` of `GET /v1/minecraft/java`; null when Mojang does not say.
-    pub java_component: Option<String>,
+    #[schema(required)]
+    java_component: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -124,16 +126,16 @@ struct JavaVersion {
     component: Option<String>,
 }
 
-async fn manifest(state: &Arc<AppState>) -> Result<Manifest, ListFailure> {
-    let url = format!("{}{MANIFEST_PATH}", state.meta.mojang);
-    document(
-        state,
-        "minecraft:manifest",
-        &url,
-        Origin::Mojang,
-        LIST_FRESH_MS,
-    )
-    .await
+async fn manifest(lists: &Lists) -> Result<Manifest, ListFailure> {
+    let url = format!("{}{MANIFEST_PATH}", lists.meta().mojang);
+    lists
+        .document(
+            keys::MINECRAFT_MANIFEST,
+            &url,
+            Origin::Mojang,
+            LIST_FRESH_MS,
+        )
+        .await
 }
 
 /// The Minecraft versions Mojang lists, releases unless asked otherwise, newest first.
@@ -164,11 +166,14 @@ pub async fn minecraft_versions(
             "`type` is release, snapshot or all; `loader` is neoforge, forge or fabric",
         ));
     };
-    let manifest = manifest(&state).await?;
-    let with_builds = match query.loader {
-        Some(loader) => Some(supported(&state, loader).await?),
-        None => None,
+    let lists = Lists::new(state);
+    let with_builds = async {
+        match query.loader {
+            Some(loader) => supported(&lists, loader).await.map(Some),
+            None => Ok(None),
+        }
     };
+    let (manifest, with_builds) = tokio::try_join!(manifest(&lists), with_builds)?;
     let kind = query.kind.unwrap_or_default();
     let versions = manifest
         .versions
@@ -218,7 +223,8 @@ pub async fn minecraft_version(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<MinecraftVersionDetails>, ApiError> {
-    let manifest = manifest(&state).await?;
+    let lists = Lists::new(state);
+    let manifest = manifest(&lists).await?;
     let Some(version) = manifest
         .versions
         .into_iter()
@@ -226,7 +232,10 @@ pub async fn minecraft_version(
     else {
         return Err(ApiError::unknown_version(&id));
     };
-    if !version.url.starts_with(&format!("{}/", state.meta.mojang)) {
+    if !version
+        .url
+        .starts_with(&format!("{}/", lists.meta().mojang))
+    {
         tracing::warn!(
             version = %id,
             url = %version.url,
@@ -234,9 +243,10 @@ pub async fn minecraft_version(
         );
         return Err(ListFailure::unreadable(Origin::Mojang).into());
     }
-    let key = format!("minecraft:version:{id}");
-    let details: VersionDocument =
-        document(&state, &key, &version.url, Origin::Mojang, DETAILS_FRESH_MS).await?;
+    let key = keys::minecraft_version(&id);
+    let details: VersionDocument = lists
+        .document(&key, &version.url, Origin::Mojang, DETAILS_FRESH_MS)
+        .await?;
     Ok(Json(MinecraftVersionDetails {
         id: version.id,
         kind: version.kind,

@@ -1,28 +1,25 @@
 use std::{sync::Arc, time::Duration};
 
-use axum::{
-    body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, Method, Uri},
-    response::Response,
-};
+use axum::{extract::State, http::Method, response::Response};
 
 use crate::{
     app::AppState,
-    auth::Pool,
-    batch::Batch,
+    batch::{self, Batch},
     clock::{DAY_MS, HOUR_MS, MINUTE_MS},
     error::ApiError,
     load::PerId,
-    passthrough::{self, Freshness, fresh, is_id},
+    passthrough::{self, Freshness, Keeping, Owned, Request, Routes, RowOf, fresh},
     upstream::Source,
 };
 
 pub const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The cache table of the CurseForge routes.
-pub fn freshness(segments: &[&str]) -> Option<Freshness> {
+fn is_id(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn freshness(segments: &[&str]) -> Option<Freshness> {
     match segments {
         ["mods", "search"] => fresh(5 * MINUTE_MS, None),
         ["categories"] | ["minecraft", "version"] | ["minecraft", "modloader"] => {
@@ -46,24 +43,70 @@ pub fn freshness(segments: &[&str]) -> Option<Freshness> {
     }
 }
 
-/// A single-id route whose answer is one row of a batch, kept under the batch's key for the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Share {
+enum Share {
     Mod(u64),
     File { project: u64, file: u64 },
 }
 
-pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
+fn shared_id(segment: &str) -> Option<u64> {
+    segment
+        .parse()
+        .ok()
+        .filter(|id: &u64| id.to_string() == segment)
+}
+
+fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
     if query.is_some_and(|query| !query.is_empty()) {
         return None;
     }
     match segments {
-        ["mods", project] => project.parse().ok().map(Share::Mod),
+        ["mods", project] => shared_id(project).map(Share::Mod),
         ["mods", project, "files", file] => Some(Share::File {
-            project: project.parse().ok()?,
-            file: file.parse().ok()?,
+            project: shared_id(project)?,
+            file: shared_id(file)?,
         }),
         _ => None,
+    }
+}
+
+struct Api;
+
+impl Routes for Api {
+    const SOURCE: Source = Source::CurseForge;
+
+    async fn special(
+        state: &Arc<AppState>,
+        request: &Request,
+        segments: &[&str],
+    ) -> Option<Response> {
+        if request.method != Method::POST || request.has_query() {
+            return None;
+        }
+        let batch = Batch::of(segments)?;
+        let ids = batch.ids(&request.body)?;
+        let pool = request.pool.clone();
+        Some(batch::answer(state.clone(), pool, batch, ids, request.forced()).await)
+    }
+
+    fn keeping(segments: &[&str], query: Option<&str>) -> Option<Keeping> {
+        let freshness = freshness(segments)?;
+        let share = share_of(segments, query);
+        Some(Keeping {
+            freshness,
+            key: match share {
+                Some(Share::Mod(project)) => Some(Batch::Mods.key(&project)),
+                _ => None,
+            },
+            row_of: share.map(|_| batch::row_of as RowOf),
+            owned: match share {
+                Some(Share::File { project, file }) => Some(Owned {
+                    key: Batch::Files.key(&file),
+                    owner: project,
+                }),
+                _ => None,
+            },
+        })
     }
 }
 
@@ -72,7 +115,8 @@ pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
 /// The query string goes to CurseForge as it came, and the answer comes back with CurseForge's status, content type
 /// and body, marked `X-Cache`. The routes of the cache table are kept for their fresh time; every other route is
 /// asked each time. `Cache-Control: no-cache` asks CurseForge again and keeps the new answer. A kept answer that is
-/// no longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails.
+/// no longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails, unless it is
+/// a 404.
 #[utoipa::path(
     get,
     operation_id = "curseforge_get",
@@ -97,24 +141,9 @@ pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
 )]
 pub async fn passthrough_get(
     State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    pool: Pool,
-    uri: Uri,
-    headers: HeaderMap,
+    request: passthrough::Request,
 ) -> Response {
-    passthrough::passthrough(
-        state,
-        Source::CurseForge,
-        passthrough::Request {
-            path,
-            pool,
-            method: Method::GET,
-            uri,
-            headers,
-            body: Bytes::new(),
-        },
-    )
-    .await
+    passthrough::answer::<Api>(state, request).await
 }
 
 /// What `POST api.curseforge.com/v1/{path}` answers to this body.
@@ -149,25 +178,9 @@ pub async fn passthrough_get(
 )]
 pub async fn passthrough_post(
     State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    pool: Pool,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: passthrough::Request,
 ) -> Response {
-    passthrough::passthrough(
-        state,
-        Source::CurseForge,
-        passthrough::Request {
-            path,
-            pool,
-            method: Method::POST,
-            uri,
-            headers,
-            body,
-        },
-    )
-    .await
+    passthrough::answer::<Api>(state, request).await
 }
 
 #[cfg(test)]
@@ -179,7 +192,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_stays_fresh_for_the_time_of_its_route() {
-        let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+        let mock = Mock::start(|_, _| reply(200, "{}")).await;
         let gateway = gateway(&mock);
         get(&gateway.router, "/v1/curseforge/mods/1").await;
         get(&gateway.router, "/v1/curseforge/mods/search?gameId=432").await;
@@ -210,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn not_found_is_kept_for_the_shorter_not_found_time() {
-        let mock = Mock::start(Duration::ZERO, |_, _| reply(404, "")).await;
+        let mock = Mock::start(|_, _| reply(404, "")).await;
         let gateway = gateway(&mock);
         assert_eq!(
             get(&gateway.router, "/v1/curseforge/mods/1").await.status,
@@ -252,5 +265,19 @@ mod tests {
         assert_eq!(share_of(&["mods", "1"], Some("")), Some(Share::Mod(1)));
         assert_eq!(share_of(&["mods", "1"], Some("gameId=432")), None);
         assert_eq!(share_of(&["mods", "1", "files", "10"], Some("x=1")), None);
+    }
+
+    #[test]
+    fn an_id_written_another_way_is_not_shared_with_the_batches() {
+        assert_eq!(share_of(&["mods", "0001"], None), None);
+        assert_eq!(share_of(&["mods", "1", "files", "010"], None), None);
+        assert_eq!(share_of(&["mods", "01", "files", "10"], None), None);
+        assert_eq!(
+            share_of(&["mods", "1", "files", "10"], None),
+            Some(Share::File {
+                project: 1,
+                file: 10
+            })
+        );
     }
 }

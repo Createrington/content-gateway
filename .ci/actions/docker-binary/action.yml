@@ -1,6 +1,14 @@
 name: Build the static binary with Docker
 description: Build the Dockerfile's binary stage into build/content-gateway, installing the docker CLI with BuildKit when the job has none
 
+inputs:
+  commit:
+    description: The commit /v1/healthz reports. Left empty, the build reports none.
+    default: ""
+  built-at:
+    description: The build time /v1/healthz reports. Left empty, the build reports none.
+    default: ""
+
 runs:
   using: composite
   steps:
@@ -16,6 +24,13 @@ runs:
 
     - name: Build the binary stage
       shell: bash
+      env:
+        COMMIT: ${{ inputs.commit }}
+        BUILT_AT: ${{ inputs.built-at }}
       run: |
-        docker build --target binary --output type=local,dest=build .
+        args=()
+        # An empty build arg is still set, and the binary would report "" instead of null.
+        if [ -n "$COMMIT" ]; then args+=(--build-arg "CONTENT_GATEWAY_COMMIT=$COMMIT"); fi
+        if [ -n "$BUILT_AT" ]; then args+=(--build-arg "CONTENT_GATEWAY_BUILT_AT=$BUILT_AT"); fi
+        docker build --target binary --output type=local,dest=build "${args[@]}" .
         test -x build/content-gateway

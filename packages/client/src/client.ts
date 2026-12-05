@@ -1,7 +1,6 @@
+import { ContentGatewayError } from "./errors.js";
 import type {
-  ApiError,
   BudgetSnapshot,
-  ErrorCode,
   Health,
   JavaRuntime,
   Loader,
@@ -13,8 +12,32 @@ import type {
   VersionFilesRequest,
   paths,
 } from "./gateway.js";
+import type { BudgetedOptions, Query, RequestOptions } from "./options.js";
+import type {
+  Call,
+  Method,
+  Operation,
+  RouteCall,
+  RouteAnswer,
+  RouteMethod,
+  RouteQuery,
+} from "./routes.js";
+import {
+  asApiError,
+  attemptSignal,
+  fillPath,
+  followSignal,
+  isCacheStatus,
+  isObject,
+  queryString,
+  readBody,
+  retryAfterMs,
+  signalOf,
+  sleep,
+  type CacheStatus,
+} from "./transport.js";
 
-/** How long one request to the gateway may take, above the 10 s the gateway gives an upstream. */
+/** How long one request to the gateway may take, above the 12 s its version routes wait at most and the 10 s it gives an upstream. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
 
 /** How long `resolve()` may take unless its options say otherwise, above the gateway's 40 s worst case. */
@@ -22,7 +45,6 @@ export const RESOLVE_TIMEOUT_MS = 60_000;
 
 const CACHE_HEADER = "x-cache";
 const POOL_HEADER = "x-budget-pool";
-const CACHE_STATUSES = ["hit", "miss", "stale"] as const;
 const UNAUTHENTICATED: keyof paths = "/v1/healthz";
 
 export interface ContentGatewayOptions {
@@ -38,86 +60,24 @@ export interface ContentGatewayOptions {
   fetch?: typeof globalThis.fetch;
 }
 
-/** Query parameters as an object; `null` and `undefined` values are left out. */
-export type Query =
-  | URLSearchParams
-  | Record<string, string | number | boolean | null | undefined>;
-
-/** What every call takes. */
-export interface RequestOptions {
-  /** Aborts the call, the wait for a refusal to end included. */
-  signal?: AbortSignal;
-}
-
-/** What a call that draws from the budget takes. */
-export interface BudgetedOptions extends RequestOptions {
-  /** The pool this call draws from instead of the client's. */
-  pool?: string;
-  /** Ask the upstream again instead of answering from the cache (`Cache-Control: no-cache`). */
-  fresh?: boolean;
-  /** How long to wait out the gateway's refusals, in milliseconds, for background callers. */
-  waitUpToMs?: number;
-}
-
 /** What a passthrough call takes besides its method and body. */
 export interface PassthroughOptions extends BudgetedOptions {
   query?: Query;
 }
 
-/** A request's method and body: a `GET` carries none, a body makes the request a `POST`. */
-export type CurseForgeMethod =
-  { method?: "GET"; body?: undefined } | { method?: "POST"; body?: unknown };
+/** A request's method and body: a `GET` carries none, a body other than `null` makes the request a `POST`. */
+export type PassthroughMethod =
+  { method?: "GET"; body?: null } | { method?: "POST"; body?: unknown };
 
-export type CurseForgeRequest = CurseForgeMethod & PassthroughOptions;
+/** What `curseforge()` and `modrinth()` take. */
+export type PassthroughRequest = PassthroughMethod & PassthroughOptions;
 
-/** A Modrinth call's options, as `CurseForgeRequest`: the calls draw from the pool's Modrinth budget. */
-export type ModrinthRequest = CurseForgeRequest;
+export type CurseForgeMethod = PassthroughMethod;
 
-type Method = "get" | "post";
+export type CurseForgeRequest = PassthroughRequest;
 
-type Operation<P extends keyof paths, M extends Method> = Extract<
-  paths[P][M],
-  { responses: unknown }
->;
-
-type RouteMethod<P extends keyof paths> = {
-  [M in Method]: [Operation<P, M>] extends [never] ? never : M;
-}[Method];
-
-type RouteQuery<P extends keyof paths, M extends RouteMethod<P>> =
-  Operation<P, M> extends { parameters: { query?: infer Q } }
-    ? NonNullable<Q>
-    : never;
-
-type RouteAnswer<O> = O extends {
-  responses: { 200: { content: { "application/json": infer A } } };
-}
-  ? A
-  : never;
-
-type RouteCall<O> = (O extends {
-  parameters: { path: infer T extends Record<string, string> };
-}
-  ? { params: T }
-  : { params?: never }) &
-  (O extends { parameters: { query: infer Q extends Query } }
-    ? { query: Q }
-    : {
-        query?: O extends { parameters: { query?: infer Q extends Query } }
-          ? Q
-          : never;
-      }) &
-  (O extends { requestBody: { content: { "application/json": infer B } } }
-    ? { body: B }
-    : { body?: never }) &
-  BudgetedOptions & { timeoutMs?: number };
-
-interface Call extends BudgetedOptions {
-  params?: Record<string, string>;
-  query?: Query;
-  body?: unknown;
-  timeoutMs?: number;
-}
+/** A Modrinth call's options: the calls draw from the pool's Modrinth budget. */
+export type ModrinthRequest = PassthroughRequest;
 
 /** What `resolve()` asks for. */
 export interface ResolveOptions
@@ -160,9 +120,6 @@ export type JavaRuntimeOptions = (
 ) &
   RequestOptions;
 
-/** How the gateway answered a passthrough call, from `X-Cache`. */
-export type CacheStatus = (typeof CACHE_STATUSES)[number];
-
 /** What an upstream (CurseForge or Modrinth) answered through the gateway. */
 export interface PassthroughAnswer {
   /** The upstream's status, as it came. */
@@ -176,33 +133,6 @@ export interface PassthroughAnswer {
 }
 
 export type CurseForgeAnswer = PassthroughAnswer;
-
-/**
- * An answer that is not the one asked for: the gateway's own error, or, from the gateway's own routes, anything
- * but its JSON (an upstream's failure passed on by `resolve()`, a page from something else at the base URL).
- * `code` is `null` unless it was the gateway's JSON error.
- */
-export class ContentGatewayError extends Error {
-  readonly status: number;
-  readonly code: ErrorCode | null;
-  readonly pool: string | null;
-  /** When the next call can go out, on a refused call: the body's `retryAfterMs`, else `Retry-After`. */
-  readonly retryAfterMs: number | null;
-
-  constructor(
-    status: number,
-    error: ApiError | null,
-    fallback: string,
-    retryAfterMs: number | null = null,
-  ) {
-    super(error?.message ?? fallback);
-    this.name = "ContentGatewayError";
-    this.status = status;
-    this.code = error?.code ?? null;
-    this.pool = error?.pool ?? null;
-    this.retryAfterMs = error?.retryAfterMs ?? retryAfterMs;
-  }
-}
 
 interface Sent {
   response: Response;
@@ -228,7 +158,8 @@ export class ContentGateway {
     this.token = options.token;
     this.pool = options.pool;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.fetch = options.fetch ?? globalThis.fetch;
+    const fetch = options.fetch ?? globalThis.fetch;
+    this.fetch = (input, init) => fetch(input, init);
   }
 
   /** `GET /v1/healthz`, which needs no token. */
@@ -248,15 +179,15 @@ export class ContentGateway {
   /** Sends `api.curseforge.com/v1/<path>` (such as `mods/search`) through the gateway; CurseForge's answer comes back whatever its status, and only the gateway's own answers throw `ContentGatewayError`. */
   async curseforge(
     path: string,
-    request: CurseForgeRequest = {},
-  ): Promise<CurseForgeAnswer> {
+    request: PassthroughRequest = {},
+  ): Promise<PassthroughAnswer> {
     return this.passthrough("curseforge", path, request);
   }
 
   /** Sends `api.modrinth.com/v2/<path>` (such as `project/sodium`) through the gateway; Modrinth's answer comes back whatever its status, and only the gateway's own answers throw `ContentGatewayError`. */
   async modrinth(
     path: string,
-    request: ModrinthRequest = {},
+    request: PassthroughRequest = {},
   ): Promise<PassthroughAnswer> {
     return this.passthrough("modrinth", path, request);
   }
@@ -264,7 +195,7 @@ export class ContentGateway {
   /** `GET /v1/modrinth/version_file/<sha1>`: the version Modrinth lists the file under, or a 404. */
   async modrinthVersionFile(
     sha1: string,
-    options: PassthroughOptions = {},
+    options: BudgetedOptions = {},
   ): Promise<PassthroughAnswer> {
     return this.passthrough(
       "modrinth",
@@ -276,7 +207,7 @@ export class ContentGateway {
   /** `POST /v1/modrinth/version_files`: the versions Modrinth lists these SHA-1s under, keyed by lowercase hash. */
   async modrinthVersionFiles(
     hashes: readonly string[],
-    options: PassthroughOptions = {},
+    options: BudgetedOptions = {},
   ): Promise<PassthroughAnswer> {
     const body: VersionFilesRequest = {
       hashes: [...hashes],
@@ -349,6 +280,9 @@ export class ContentGateway {
     options: JavaRuntimeOptions,
   ): Promise<JavaRuntime> {
     const { signal, ...runtime } = options;
+    if ((runtime.major === undefined) === (runtime.component === undefined)) {
+      throw new TypeError("pass either major or component");
+    }
     return this.call("get", "/v1/minecraft/java", {
       query: { platform, ...runtime },
       signal,
@@ -382,17 +316,21 @@ export class ContentGateway {
       isCacheStatus(cache)
         ? `the ${answered} is an upstream's, passed on by the gateway (X-Cache: ${cache})`
         : `the ${answered} is not the gateway's JSON`,
+      null,
+      body,
+      response.headers,
     );
   }
 
   private async passthrough(
     upstream: "curseforge" | "modrinth",
     path: string,
-    request: CurseForgeRequest,
+    request: PassthroughRequest,
   ): Promise<PassthroughAnswer> {
     const { method: asked, ...rest } = request;
-    const method = asked ?? (request.body === undefined ? "GET" : "POST");
-    if (method === "GET" && request.body !== undefined) {
+    const hasBody = request.body !== undefined && request.body !== null;
+    const method = asked ?? (hasBody ? "POST" : "GET");
+    if (method === "GET" && hasBody) {
       throw new TypeError(
         `a GET to ${path} cannot carry a body; leave method unset or make it POST`,
       );
@@ -413,6 +351,9 @@ export class ContentGateway {
           (cache === null
             ? "no X-Cache header"
             : `X-Cache ${JSON.stringify(cache)} is not one the gateway sends`),
+        null,
+        body,
+        response.headers,
       );
     }
     return {
@@ -434,11 +375,11 @@ export class ContentGateway {
     }
     if (options.fresh) headers.set("cache-control", "no-cache");
     let body: string | undefined;
-    if (options.body !== undefined) {
+    if (options.body !== undefined && options.body !== null) {
       headers.set("content-type", "application/json");
       body = JSON.stringify(options.body);
     }
-    const deadline = Date.now() + (options.waitUpToMs ?? 0);
+    const deadline = performance.now() + (options.waitUpToMs ?? 0);
     const caller = followSignal(options.signal);
 
     try {
@@ -462,7 +403,7 @@ export class ContentGateway {
         if (
           response.status === 503 &&
           wait !== null &&
-          Date.now() + wait <= deadline
+          performance.now() + wait <= deadline
         ) {
           await sleep(wait, caller.signal);
           continue;
@@ -473,135 +414,12 @@ export class ContentGateway {
           `the gateway answered ${response.status} to ${options.method} ${options.path}` +
             (typeof answer === "string" && answer !== "" ? `: ${answer}` : ""),
           wait,
+          answer,
+          response.headers,
         );
       }
     } finally {
       caller.stop();
     }
   }
-}
-
-function signalOf(
-  options: RequestOptions | AbortSignal,
-): AbortSignal | undefined {
-  return "aborted" in options ? options : options.signal;
-}
-
-function followSignal(signal: AbortSignal | undefined): {
-  signal: AbortSignal | undefined;
-  stop: () => void;
-} {
-  if (signal === undefined || signal instanceof AbortSignal) {
-    return { signal, stop: () => {} };
-  }
-  const foreign: EventTarget & Pick<AbortSignal, "aborted" | "reason"> = signal;
-  const controller = new AbortController();
-  const abort = (): void => controller.abort(foreign.reason);
-  if (foreign.aborted) abort();
-  else foreign.addEventListener("abort", abort, { once: true });
-  return {
-    signal: controller.signal,
-    stop: () => foreign.removeEventListener("abort", abort),
-  };
-}
-
-function fillPath(
-  route: string,
-  params: Record<string, string> | undefined,
-): string {
-  return route.replace(/\{(\w+)\}/g, (_, name: string) => {
-    const value = params?.[name];
-    if (value === undefined) {
-      throw new TypeError(`no value for {${name}} in ${route}`);
-    }
-    return encodeURIComponent(value);
-  });
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isCacheStatus(value: string | null): value is CacheStatus {
-  return (CACHE_STATUSES as readonly string[]).includes(value ?? "");
-}
-
-function queryString(query: Query | undefined): string {
-  if (query === undefined) return "";
-  let parameters: URLSearchParams;
-  if (query instanceof URLSearchParams) {
-    parameters = query;
-  } else {
-    parameters = new URLSearchParams();
-    for (const [name, value] of Object.entries(query)) {
-      if (value !== undefined && value !== null) {
-        parameters.set(name, String(value));
-      }
-    }
-  }
-  const encoded = parameters.toString();
-  return encoded === "" ? "" : `?${encoded}`;
-}
-
-function attemptSignal(
-  timeoutMs: number,
-  signal: AbortSignal | undefined,
-): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal === undefined ? timeout : AbortSignal.any([timeout, signal]);
-}
-
-async function readBody(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text === "") return null;
-  const type = response.headers.get("content-type") ?? "";
-  if (!/\bjson\b/i.test(type)) return text;
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return text;
-  }
-}
-
-function asApiError(body: unknown): ApiError | null {
-  if (!isObject(body)) return null;
-  const { code, message } = body;
-  if (typeof code !== "string" || typeof message !== "string") return null;
-  return {
-    code,
-    message,
-    pool: typeof body.pool === "string" ? body.pool : null,
-    retryAfterMs:
-      typeof body.retryAfterMs === "number" ? body.retryAfterMs : null,
-  };
-}
-
-function retryAfterMs(
-  response: Response,
-  error: ApiError | null,
-): number | null {
-  if (typeof error?.retryAfterMs === "number") return error.retryAfterMs;
-  const header = response.headers.get("retry-after");
-  if (header !== null && /^\d+$/.test(header.trim())) {
-    return Number(header.trim()) * 1000;
-  }
-  return null;
-}
-
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }

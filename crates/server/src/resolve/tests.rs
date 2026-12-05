@@ -1,10 +1,11 @@
+use std::time::Duration;
+
 use axum::http::Request;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::*;
-use crate::{
-    app::Timeouts, config::DEFAULT_USER_AGENT, curseforge::TIMEOUT, modrinth, test_support::*,
-};
+use super::{cdn::CDN_AT_ONCE, *};
+use crate::{app::Timeouts, curseforge::TIMEOUT, modrinth, test_support::*};
 
 const JEI_SHA1: &str = "3e1dd9fb5ea2f0dd4ffcc2b1a7d0bb1a1a9d6a8e";
 const SODIUM_SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -50,7 +51,7 @@ async fn resolve(gateway: &Gateway, body: &str) -> Got {
 
 #[tokio::test]
 async fn takes_curseforge_then_modrinth_then_the_cdn_and_says_when_nothing_has_a_file() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[
@@ -138,7 +139,7 @@ async fn takes_curseforge_then_modrinth_then_the_cdn_and_says_when_nothing_has_a
 
 #[tokio::test]
 async fn the_cdn_is_skipped_when_asked_and_a_wrong_size_is_no_answer() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[
@@ -173,7 +174,7 @@ async fn the_cdn_is_skipped_when_asked_and_a_wrong_size_is_no_answer() {
 
 #[tokio::test]
 async fn a_modrinth_failure_asks_the_cdn_and_marks_the_rest_for_a_retry() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[
@@ -199,7 +200,7 @@ async fn a_modrinth_failure_asks_the_cdn_and_marks_the_rest_for_a_retry() {
 
 #[tokio::test]
 async fn a_curseforge_failure_is_the_passthrough_s_answer() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(500, "{}")).await;
+    let mock = Mock::start(|_, _| reply(500, "{}")).await;
     let failing = gateway(&mock);
     let got = resolve(&failing, r#"{"fileIds":[1003]}"#).await;
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -220,7 +221,7 @@ async fn a_curseforge_failure_is_the_passthrough_s_answer() {
 
 #[tokio::test]
 async fn refuses_a_bad_body() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     for body in ["{}", r#"{"fileIds":[]}"#, r#"{"fileIds":["x"]}"#, "nope"] {
         let got = resolve(&gateway, body).await;
@@ -244,7 +245,7 @@ fn the_longest_call_is_the_three_sources_in_a_row() {
 
 #[tokio::test]
 async fn a_file_without_a_name_or_size_keeps_its_link_and_skips_the_cdn() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             json!({ "data": [
@@ -269,19 +270,6 @@ async fn a_file_without_a_name_or_size_keeps_its_link_and_skips_the_cdn() {
     assert_eq!(files[1]["size"], 80);
     assert_eq!(files[1]["retry"], false);
     assert!(mock.seen().iter().all(|seen| seen.method != "HEAD"));
-}
-
-#[test]
-fn builds_the_cdn_address_like_curseforge_does() {
-    let cdn = Cdn::new(CURSEFORGE_CDN, DEFAULT_USER_AGENT, CDN_TIMEOUT, CDN_WAIT).unwrap();
-    assert_eq!(
-        cdn.url(4567890, "Create-1.20.1 (v0.5.1f)!'*.jar"),
-        "https://mediafilez.forgecdn.net/files/4567/890/Create-1.20.1%20%28v0.5.1f%29%21%27%2A.jar"
-    );
-    assert_eq!(
-        cdn.url(999, "ü.jar"),
-        "https://mediafilez.forgecdn.net/files/0/999/%C3%BC.jar"
-    );
 }
 
 fn only_on_the_cdn(head: Reply) -> impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static {
@@ -328,7 +316,7 @@ async fn a_curseforge_that_does_not_answer_in_time_is_a_504() {
 
 #[tokio::test]
 async fn a_cdn_error_asks_for_a_retry_and_is_not_kept() {
-    let mock = Mock::start(Duration::ZERO, only_on_the_cdn(cdn_reply(503, "0"))).await;
+    let mock = Mock::start(only_on_the_cdn(cdn_reply(503, "0"))).await;
     let gateway = gateway(&mock);
     for asked in 1..=2 {
         let got = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
@@ -380,7 +368,7 @@ async fn a_check_of_the_same_file_joins_the_one_running() {
         async move { post_json(&router, "/v1/resolve", r#"{"fileIds":[1003]}"#).await }
     });
     until("the second check to join it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();
@@ -391,18 +379,6 @@ async fn a_check_of_the_same_file_joins_the_one_running() {
         assert_eq!(file["retry"], false);
     }
     assert_eq!(heads(&mock), 1);
-}
-
-#[test]
-fn a_kept_cdn_verdict_reads_back_as_it_was_given() {
-    for verdict in [
-        CdnVerdict::Found("https://mediafilez.forgecdn.net/files/1/3/a.jar".to_owned()),
-        CdnVerdict::Missing,
-    ] {
-        let entry = verdict.entry(NOV_3_2026_20H).unwrap();
-        assert_eq!(CdnVerdict::kept(&entry), verdict);
-    }
-    assert!(CdnVerdict::Unknown.entry(NOV_3_2026_20H).is_none());
 }
 
 #[tokio::test]
@@ -426,10 +402,7 @@ async fn a_check_outlives_the_request_that_started_it_and_is_kept_for_the_retry(
     assert_eq!(gave_up.json()["files"][0]["retry"], true);
 
     gate.open();
-    until("the check to finish", || {
-        gateway.state.cache.loads_running() == 0
-    })
-    .await;
+    until("the check to finish", || gateway.state.loads.count() == 0).await;
     let retried = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
     let file = &retried.json()["files"][0];
     assert_eq!(file["source"], "curseforge-cdn");
@@ -468,7 +441,7 @@ async fn checks_still_running_when_the_cdn_wait_ends_ask_for_a_retry() {
 
 #[tokio::test]
 async fn a_modrinth_link_on_another_host_is_not_given_out() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[file(1003, "create.jar", 30, CREATE_SHA1, None)]),
@@ -494,7 +467,7 @@ async fn a_modrinth_link_on_another_host_is_not_given_out() {
 
 #[tokio::test]
 async fn no_cache_asks_every_source_again() {
-    let mock = Mock::start(Duration::ZERO, only_on_the_cdn(cdn_reply(200, "30"))).await;
+    let mock = Mock::start(only_on_the_cdn(cdn_reply(200, "30"))).await;
     let gateway = gateway(&mock);
     resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
     let kept = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
@@ -522,4 +495,227 @@ async fn no_cache_asks_every_source_again() {
             "HEAD /files/1/3/create.jar"
         ]
     );
+}
+
+#[tokio::test]
+async fn an_empty_link_is_no_link() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
+        "/v1/mods/files" => reply(
+            200,
+            files_answer(&[file(1002, "sodium.jar", 20, SODIUM_SHA1, Some(""))]),
+        ),
+        "/v2/version_files" => reply(200, modrinth_answer(&[(SODIUM_SHA1, "sodium.jar")])),
+        uri => panic!("unexpected {uri}"),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let got = resolve(&gateway, r#"{"fileIds":[1002]}"#).await;
+    assert_eq!(got.json()["files"][0]["source"], "modrinth");
+}
+
+#[tokio::test]
+async fn a_row_with_bad_hashes_keeps_its_link_and_one_that_does_not_read_is_worth_a_retry() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
+        "/v1/mods/files" => reply(
+            200,
+            json!({ "data": [
+                { "id": 1001, "modId": 100, "downloadUrl": "https://edge.forgecdn.net/a.jar", "hashes": null },
+                { "id": 1002, "modId": 100, "downloadUrl": "https://edge.forgecdn.net/b.jar",
+                  "hashes": [{ "value": null, "algo": 1 }, { "value": "x", "algo": 900 }, 5, { "value": JEI_SHA1, "algo": 1 }] },
+                { "id": 1003, "modId": 100, "downloadUrl": { "not": "a link" } },
+            ] })
+            .to_string(),
+        ),
+        uri => panic!("unexpected {uri}"),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let got = resolve(&gateway, r#"{"fileIds":[1001,1002,1003,1004]}"#).await;
+    let files = got.json()["files"].clone();
+    assert_eq!(files[0]["url"], "https://edge.forgecdn.net/a.jar");
+    assert_eq!(files[0]["sha1"], Value::Null);
+    assert_eq!(files[1]["url"], "https://edge.forgecdn.net/b.jar");
+    assert_eq!(files[1]["sha1"], JEI_SHA1);
+    assert_eq!(
+        (&files[2]["source"], &files[2]["retry"]),
+        (&Value::Null, &json!(true))
+    );
+    assert_eq!(
+        (&files[3]["source"], &files[3]["retry"]),
+        (&Value::Null, &json!(false))
+    );
+}
+
+fn unlinked_files(count: u64) -> Vec<Value> {
+    (0..count)
+        .map(|n| file(1000 + n, "a.jar", 10, &format!("{n:040x}"), None))
+        .collect()
+}
+
+fn asking_for(count: u64) -> String {
+    let ids: Vec<String> = (0..count).map(|n| (1000 + n).to_string()).collect();
+    format!(r#"{{"fileIds":[{}],"cdn":false}}"#, ids.join(","))
+}
+
+#[tokio::test]
+async fn a_modrinth_call_that_fails_costs_only_its_own_files_their_answer() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
+        "/v1/mods/files" => {
+            let asked: Value = serde_json::from_str(&seen.body).unwrap();
+            let asked: Vec<u64> = serde_json::from_value(asked["fileIds"].clone()).unwrap();
+            let files: Vec<Value> = unlinked_files(150)
+                .into_iter()
+                .filter(|file| asked.contains(&file["id"].as_u64().unwrap()))
+                .collect();
+            reply(200, files_answer(&files))
+        }
+        "/v2/version_files" if seen.body.contains(&format!("{:040x}", 0)) => {
+            let first = format!("{:040x}", 0);
+            reply(200, modrinth_answer(&[(&first, "first.jar")]))
+        }
+        "/v2/version_files" => reply(500, "{}"),
+        uri => panic!("unexpected {uri}"),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    let got = resolve(&gateway, &asking_for(150)).await;
+    assert_eq!(got.status, StatusCode::OK);
+    let files = got.json()["files"].clone();
+    assert_eq!(files[0]["source"], "modrinth");
+    assert_eq!(
+        (&files[99]["source"], &files[99]["retry"]),
+        (&Value::Null, &json!(false))
+    );
+    assert_eq!(
+        (&files[100]["source"], &files[100]["retry"]),
+        (&Value::Null, &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn files_that_need_more_modrinth_calls_than_a_minute_allows_are_refused() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
+        "/v1/mods/files" => reply(200, files_answer(&unlinked_files(150))),
+        uri => panic!("unexpected {uri}"),
+    })
+    .await;
+    let mut config = config(vec![consumer("app", TOKEN, &["launcher"])], 300);
+    config.modrinth_per_minute = 1;
+    let state = AppState::new(
+        &config,
+        &addresses_at(&mock.base),
+        Timeouts::default(),
+        crate::clock::TestClock::at(NOV_3_2026_20H),
+        None,
+    );
+    let router = crate::app::router(Arc::new(state.unwrap()));
+    let got = post_json(&router, "/v1/resolve", &asking_for(150)).await;
+    assert_eq!(got.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(got.json()["code"], "REQUEST_TOO_LARGE");
+    assert!(got.json()["message"].as_str().unwrap().contains("Modrinth"));
+}
+
+#[tokio::test]
+async fn a_body_too_large_or_of_another_type_is_told_so() {
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
+    let gateway = gateway(&mock);
+    let untyped = send(
+        &gateway.router,
+        Request::post("/v1/resolve"),
+        r#"{"fileIds":[1]}"#,
+    )
+    .await;
+    let large = format!(r#"{{"fileIds":[1]{}}}"#, " ".repeat(2 * 1024 * 1024));
+    let large = resolve(&gateway, &large).await;
+    for (got, named) in [(untyped, "Content-Type: application/json"), (large, "2 MB")] {
+        assert_eq!(got.status, StatusCode::BAD_REQUEST);
+        assert_eq!(got.json()["code"], "INVALID_BODY");
+        let message = got.json()["message"].as_str().unwrap().to_owned();
+        assert!(message.contains(named), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_cdn_answer_without_a_size_asks_for_a_retry_and_is_not_kept() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let length = socket.read(&mut request).await.unwrap();
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&request[..length]).to_lowercase());
+            let answer = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+            socket.write_all(answer).await.unwrap();
+        }
+    });
+    let mock = Mock::start(only_on_the_cdn(cdn_reply(200, "30"))).await;
+    let addresses = crate::app::Addresses {
+        curseforge_cdn: base,
+        ..addresses_at(&mock.base)
+    };
+    let state = AppState::new(
+        &config(vec![consumer("app", TOKEN, &["launcher"])], 300),
+        &addresses,
+        Timeouts::default(),
+        crate::clock::TestClock::at(NOV_3_2026_20H),
+        None,
+    );
+    let router = crate::app::router(Arc::new(state.unwrap()));
+    for asked in 1..=2 {
+        let got = post_json(&router, "/v1/resolve", r#"{"fileIds":[1003]}"#).await;
+        assert_eq!(got.json()["files"][0]["retry"], true);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), asked);
+        assert!(requests[0].starts_with("head /files/1/3/create.jar"));
+        assert!(!requests[0].contains("accept-encoding"));
+    }
+}
+
+#[tokio::test]
+async fn concurrent_resolves_share_one_limit_on_cdn_checks() {
+    let (mock, gate) = Mock::held_when(
+        |seen| seen.method == "HEAD",
+        |_, seen| match seen.uri.as_str() {
+            "/v1/mods/files" => {
+                let asked: Value = serde_json::from_str(&seen.body).unwrap();
+                let files: Vec<Value> = asked["fileIds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| {
+                        let id = id.as_u64().unwrap();
+                        file(id, &format!("{id}.jar"), 30, &format!("{id:040x}"), None)
+                    })
+                    .collect();
+                reply(200, files_answer(&files))
+            }
+            "/v2/version_files" => reply(200, "{}"),
+            _ => cdn_reply(200, "30"),
+        },
+    )
+    .await;
+    let gateway = gateway(&mock);
+    let checks = async {
+        until("the first checks", || heads(&mock) == CDN_AT_ONCE).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(heads(&mock), CDN_AT_ONCE);
+        gate.open();
+    };
+    let (first, second, ()) = tokio::join!(
+        resolve(&gateway, r#"{"fileIds":[1001,1002,1003,1004,1005,1006]}"#),
+        resolve(&gateway, r#"{"fileIds":[2001,2002,2003,2004,2005,2006]}"#),
+        checks,
+    );
+    for got in [first, second] {
+        assert_eq!(got.status, StatusCode::OK);
+        for file in got.json()["files"].as_array().unwrap() {
+            assert_eq!(file["source"], "curseforge-cdn", "{file}");
+        }
+    }
+    assert_eq!(heads(&mock), 12);
 }

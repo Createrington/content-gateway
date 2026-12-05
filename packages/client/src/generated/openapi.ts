@@ -6,7 +6,10 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. */
+    /**
+     * Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. A consumer
+     *     marked as owner sees every consumer's pools; any other sees only its own, while the minute's totals cover all.
+     */
     get: operations["readout"];
     put?: never;
     post?: never;
@@ -28,7 +31,8 @@ export interface paths {
      * @description The query string goes to CurseForge as it came, and the answer comes back with CurseForge's status, content type
      *     and body, marked `X-Cache`. The routes of the cache table are kept for their fresh time; every other route is
      *     asked each time. `Cache-Control: no-cache` asks CurseForge again and keeps the new answer. A kept answer that is
-     *     no longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails.
+     *     no longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails, unless it is
+     *     a 404.
      */
     get: operations["curseforge_get"];
     put?: never;
@@ -210,7 +214,8 @@ export interface paths {
      *     The files are read from the cache like `POST /v1/curseforge/mods/files`, and the CurseForge calls for the ones
      *     not kept count against the budget. Modrinth answers and CDN verdicts are kept for an hour, misses for 10
      *     minutes. No bytes pass through the gateway: the consumer downloads from the address given. A null `source` with
-     *     `retry` false means no source has the file; `retry` true means a source could not be asked this time. At worst
+     *     `retry` false means no source has the file; `retry` true means a source could not be asked this time, or what it
+     *     answered about the file could not be read. At worst
      *     a call takes 40 s: 10 s for CurseForge, 10 s for Modrinth and 20 s for the CDN checks.
      */
     post: operations["resolve"];
@@ -230,12 +235,12 @@ export interface components {
       /** @description What happened, in one sentence for a log line. */
       message: string;
       /** @description The pool the refused call would have drawn from, on a refused call and an unknown pool. */
-      pool?: string | null;
+      pool?: string;
       /**
        * Format: int64
        * @description When the next call can go out, on a refused call. `Retry-After` carries the same in whole seconds.
        */
-      retryAfterMs?: number | null;
+      retryAfterMs?: number;
     };
     /** @description What `/v1/budget` answers: one budget per upstream, under one history and one source. */
     BudgetSnapshot: {
@@ -254,7 +259,7 @@ export interface components {
     DayCounts: {
       /**
        * Format: int64
-       * @description Calls that reached the upstream.
+       * @description Calls sent to the upstream, answered or not.
        */
       calls: number;
       /**
@@ -325,9 +330,9 @@ export interface components {
     /** @description What `/v1/healthz` answers: the running gateway's version and build. */
     Health: {
       /** @description When the binary was built, ISO 8601 in UTC, when the build said. */
-      builtAt?: string | null;
+      builtAt: string | null;
       /** @description The commit the binary was built from, when the build said. */
-      commit?: string | null;
+      commit: string | null;
       /**
        * @description Always `ok` when the gateway answers at all.
        * @example ok
@@ -351,7 +356,7 @@ export interface components {
       manifest: components["schemas"]["RuntimeManifest"];
       platform: string;
       /** @description When Mojang released this build of the runtime, ISO 8601, or null when Mojang does not say. */
-      released?: string | null;
+      released: string | null;
       /** @description The Java version Mojang lists, such as `21.0.7` or `8u202`. */
       version: string;
     };
@@ -367,8 +372,11 @@ export interface components {
     Loader: "neoforge" | "forge" | "fabric";
     /** @description One build of a loader. */
     LoaderVersion: {
-      /** @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports. */
-      minecraft?: string | null;
+      /**
+       * @description The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,
+       *     and for a NeoForge build whose own version does not name one.
+       */
+      minecraft: string | null;
       /** @description True for the build its maintainers recommend for the Minecraft version, where they say. */
       recommended: boolean;
       /** @description False for a beta or pre-release build. */
@@ -380,7 +388,7 @@ export interface components {
     LoaderVersions: {
       loader: components["schemas"]["Loader"];
       /** @description The Minecraft version the list was narrowed to, or null for every build. */
-      minecraft?: string | null;
+      minecraft: string | null;
       /** @description Newest first. */
       versions: components["schemas"]["LoaderVersion"][];
     };
@@ -396,12 +404,12 @@ export interface components {
     MinecraftVersionDetails: {
       id: string;
       /** @description Mojang's runtime for it, such as `java-runtime-delta`, the `component` of `GET /v1/minecraft/java`; null when Mojang does not say. */
-      javaComponent?: string | null;
+      javaComponent: string | null;
       /**
        * Format: int32
        * @description The major version of the Java the version runs on, such as 21, or null when Mojang does not say.
        */
-      javaMajor?: number | null;
+      javaMajor: number | null;
       releaseTime: string;
       type: components["schemas"]["VersionType"];
     };
@@ -414,6 +422,12 @@ export interface components {
     /** @description One pool's calls this minute. */
     PoolSnapshot: {
       consumer: string;
+      /**
+       * Format: int32
+       * @description The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make
+       *     all of them.
+       */
+      limitPerMinute: number | null;
       pool: string;
       /**
        * Format: int32
@@ -436,22 +450,22 @@ export interface components {
       /** Format: int64 */
       fileId: number;
       /** @description The file's name as CurseForge lists it, null when CurseForge does not know the file. */
-      fileName?: string | null;
+      fileName: string | null;
       /**
        * @description True when a source could not be asked for the file, so that a null `source` is worth asking again later
        *     rather than remembering.
        */
       retry: boolean;
       /** @description The file's SHA-1 as CurseForge lists it, null when CurseForge does not know the file. */
-      sha1?: string | null;
+      sha1: string | null;
       /**
        * Format: int64
        * @description The file's size in bytes as CurseForge lists it, null when CurseForge does not know the file.
        */
-      size?: number | null;
-      source?: components["schemas"]["FileSource"] | null;
+      size: number | null;
+      source: components["schemas"]["FileSource"] | null;
       /** @description The address to download the file from, or null when no source has it. */
-      url?: string | null;
+      url: string | null;
     };
     /** @description The body of `POST /v1/resolve`. */
     ResolveRequest: {
@@ -490,19 +504,19 @@ export interface components {
     Source: "redis" | "memory" | "unavailable";
     /** @description One upstream's budget: this minute over all pools and per pool, the 429 hold, and the last UTC days. */
     UpstreamBudget: {
-      /** @description The UTC days asked for, today first; a day without a single count is left out. */
+      /** @description The UTC days asked for, today first, with the same pools as `pools`; a day without a single count is left out. */
       days: components["schemas"]["DaySnapshot"][];
       /**
        * Format: date-time
        * @description Until when the upstream's 429 holds every call off, ISO 8601, or null while no hold is on.
        */
-      heldUntil?: string | null;
+      heldUntil: string | null;
       /**
        * Format: int32
        * @description Calls the minute allows over all pools.
        */
       limitPerMinute: number;
-      /** @description Every pool of every consumer, this minute. */
+      /** @description Every pool of every consumer this minute, or only the caller's own when it is not an owner. */
       pools: components["schemas"]["PoolSnapshot"][];
       /**
        * Format: date-time
@@ -523,7 +537,7 @@ export interface components {
     /** @description The body of `POST /v1/modrinth/version_files`. */
     VersionFilesRequest: {
       /**
-       * @description `sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
+       * @description `sha1` (the default), kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
        * @example sha1
        */
       algorithm?: string;
@@ -1397,7 +1411,7 @@ export interface operations {
           "application/json": components["schemas"]["ApiError"];
         };
       };
-      /** @description The files need more CurseForge calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them */
+      /** @description The files need more CurseForge or Modrinth calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them */
       413: {
         headers: {
           [name: string]: unknown;

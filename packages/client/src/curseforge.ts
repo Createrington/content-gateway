@@ -3,7 +3,7 @@ import { z } from "zod/v4";
 /** Minecraft's game id, the `gameId` of searches and the `/fingerprints/432` route. */
 export const CURSEFORGE_MINECRAFT_GAME_ID = 432;
 
-/** How many ids one call of `POST /mods`, `POST /mods/files` or `POST /fingerprints` may ask for. */
+/** How many ids CurseForge takes in one call of `POST /mods`, `POST /mods/files` or `POST /fingerprints`; through the gateway one call takes up to 1000 distinct ids, which the gateway splits. */
 export const CURSEFORGE_BATCH_SIZE = 100;
 
 export const CurseForgeHashAlgo = {
@@ -131,7 +131,7 @@ export const curseforgeFileSchema = z.looseObject({
 export const curseforgeModSchema = z.looseObject({
   id: z.number(),
   gameId: z.number().nullish(),
-  classId: z.number(),
+  classId: z.number().nullish(),
   slug: z.string(),
   name: z.string(),
   summary: z.string(),

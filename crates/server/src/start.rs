@@ -12,7 +12,7 @@ use crate::{
     serve::{self, Stopped},
 };
 
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(45);
 const OPENAPI_FLAG: &str = "--openapi";
 
 /// Runs the gateway with configuration from the environment, or prints the OpenAPI document with `--openapi`.

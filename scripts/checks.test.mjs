@@ -3,18 +3,22 @@ import { test } from "node:test";
 import { subjectProblem } from "./check-commits.mjs";
 import { topHeading, versionProblems } from "./check-python-version.mjs";
 import {
+  buildEnvNames,
   envNames,
-  inReadmeTable,
+  envProblems,
   licenceProblems,
   linesWith,
   lockedVersion,
+  rustToolchainProblems,
   versionIn,
 } from "./check-repo.mjs";
+import { scriptFor, shellSteps } from "./lint-composites.mjs";
 
 test("a subject with a listed type and scope, or no scope, passes", () => {
   assert.equal(subjectProblem("fix(server): keep the hold"), null);
-  assert.equal(subjectProblem("chore: run ci weekly"), null);
+  assert.equal(subjectProblem("chore: run ci on pull requests"), null);
   assert.equal(subjectProblem("docs(client): name the CDN host"), null);
+  assert.equal(subjectProblem("chore: update redis image"), null);
 });
 
 test("a subject outside the list names what is wrong", () => {
@@ -65,6 +69,29 @@ test("lockedVersion finds the named package", () => {
   assert.equal(lockedVersion(lock, "tokio"), null);
 });
 
+test("the Dockerfile's Rust image must be the toolchain's channel", () => {
+  const toolchain = '[toolchain]\nchannel = "1.99.1"\n';
+  const digest = `@sha256:${"a".repeat(64)}`;
+  for (const image of ["rust:1.99.1-alpine", `rust:1.99.1-alpine${digest}`]) {
+    assert.deepEqual(
+      rustToolchainProblems(`# x\nFROM ${image} AS build\n`, toolchain),
+      [],
+    );
+  }
+  assert.match(
+    rustToolchainProblems("FROM rust:1.98.0-alpine AS build", toolchain)[0],
+    /1\.98\.0.*1\.99\.1/,
+  );
+  assert.match(
+    rustToolchainProblems("FROM scratch", toolchain)[0],
+    /no rust:X-alpine image/,
+  );
+  assert.match(
+    rustToolchainProblems("FROM rust:1.99.1-alpine", "[toolchain]")[0],
+    /no channel/,
+  );
+});
+
 test("envNames reads the variable constants of config.rs", () => {
   const config = [
     'const HOST_ENV: &str = "CONTENT_GATEWAY_HOST";',
@@ -74,11 +101,43 @@ test("envNames reads the variable constants of config.rs", () => {
   assert.deepEqual(envNames(config), ["CONTENT_GATEWAY_HOST", "REDIS_URL"]);
 });
 
-test("inReadmeTable wants the variable as a row of its own", () => {
-  const readme =
-    "Set `REDIS_URL` first.\n| `CONTENT_GATEWAY_PORT` | `5005` | Port |";
-  assert.equal(inReadmeTable(readme, "CONTENT_GATEWAY_PORT"), true);
-  assert.equal(inReadmeTable(readme, "REDIS_URL"), false);
+test("buildEnvNames reads the option_env! calls", () => {
+  const health = [
+    'commit: option_env!("CONTENT_GATEWAY_COMMIT"),',
+    'version: env!("CARGO_PKG_VERSION"),',
+  ].join("\n");
+  assert.deepEqual(buildEnvNames(health), ["CONTENT_GATEWAY_COMMIT"]);
+});
+
+test("a variable the server reads needs a README row and a mention in .env.example", () => {
+  const problems = envProblems({
+    runtime: ["CONTENT_GATEWAY_PORT", "REDIS_URL"],
+    buildTime: [],
+    example: "# Set REDIS_URL too.\nCONTENT_GATEWAY_PORT=5005\n",
+    readme:
+      "Set `REDIS_URL` first.\n| `CONTENT_GATEWAY_PORT` | `5005` | Port |",
+  });
+  assert.deepEqual(problems, [
+    "REDIS_URL is read by the server but missing from the README's configuration table",
+  ]);
+});
+
+test("a documented variable the server does not read is a problem, build-time ones aside", () => {
+  const problems = envProblems({
+    runtime: ["CONTENT_GATEWAY_PORT"],
+    buildTime: ["CONTENT_GATEWAY_COMMIT"],
+    example: "CONTENT_GATEWAY_PORT=5005\n#CONTENT_GATEWAY_RETIRED=1\n",
+    readme: [
+      "| `CONTENT_GATEWAY_PORT` | `5005` | Port |",
+      "| `CONTENT_GATEWAY_COMMIT` | Commit |",
+      "| `OLD_URL` | | Gone |",
+      "| `GET /v1/healthz` | none | Health |",
+    ].join("\n"),
+  });
+  assert.deepEqual(problems, [
+    ".env.example sets CONTENT_GATEWAY_RETIRED, which the server does not read",
+    "The README has a row for OLD_URL, which the server does not read",
+  ]);
 });
 
 test("linesWith gives one-based line numbers", () => {
@@ -157,4 +216,43 @@ test("a package licence must be the root one, line endings aside", () => {
   });
   assert.match(problem, /^packages\/python-client\/LICENSE differs/);
   assert.deepEqual(rest, []);
+});
+
+test("a package without a licence is a problem", () => {
+  const root = "MIT License\n";
+  assert.deepEqual(
+    licenceProblems(root, {
+      "packages/client/LICENSE": root,
+      "packages/python-client/LICENSE": null,
+    }),
+    ["packages/python-client/LICENSE is missing: copy the root LICENSE"],
+  );
+});
+
+test("every run step of a composite becomes a script with its expressions blanked", () => {
+  const action = [
+    "runs:",
+    "  using: composite",
+    "  steps:",
+    "    - uses: actions/cache@v1",
+    "    - name: Install",
+    "      shell: bash",
+    "      run: |",
+    '        echo "${{ inputs.version }}"',
+    "        tar -x",
+    "    - shell: bash",
+    "      run: cargo deny check",
+  ].join("\n");
+  const steps = shellSteps(action);
+  assert.deepEqual(
+    steps.map(({ index, name, shell }) => ({ index, name, shell })),
+    [
+      { index: 1, name: "Install", shell: "bash" },
+      { index: 2, name: "step 3", shell: "bash" },
+    ],
+  );
+  assert.equal(
+    scriptFor("setup", steps[0]),
+    `#!/usr/bin/env bash\n# setup: Install\nset -eo pipefail\necho "${"_".repeat(21)}"\ntar -x\n`,
+  );
 });

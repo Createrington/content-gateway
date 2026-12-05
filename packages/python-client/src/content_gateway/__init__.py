@@ -1,23 +1,10 @@
-from .client import (
-    DEFAULT_TIMEOUT,
-    MODRINTH_CDN_HOST,
-    RESOLVE_TIMEOUT,
-    AsyncContentGateway,
-    CacheStatus,
-    ContentGateway,
-    ContentGatewayError,
-    Method,
-    PassthroughAnswer,
-    Query,
-    modrinth_file_url,
-)
+from .client import DEFAULT_TIMEOUT, RESOLVE_TIMEOUT, AsyncContentGateway, ContentGateway
+from .errors import ApiError, ContentGatewayError, ErrorCode, KnownErrorCode
 from .generated import (
-    ApiError,
     BudgetSnapshot,
     DayCounts,
     DayPoolSnapshot,
     DaySnapshot,
-    ErrorCode,
     FileSource,
     Health,
     JavaRuntime,
@@ -40,6 +27,8 @@ from .generated import (
     VersionType,
 )
 from .generated import Source as BudgetSource
+from .modrinth import MODRINTH_CDN_HOST, modrinth_file_url
+from .types import CacheStatus, Method, PassthroughAnswer, Query, QueryValue
 
 __all__ = [
     "DEFAULT_TIMEOUT",
@@ -59,6 +48,7 @@ __all__ = [
     "FileSource",
     "Health",
     "JavaRuntime",
+    "KnownErrorCode",
     "Latest",
     "Loader",
     "LoaderVersion",
@@ -70,6 +60,7 @@ __all__ = [
     "PassthroughAnswer",
     "PoolSnapshot",
     "Query",
+    "QueryValue",
     "ResolveRequest",
     "Resolved",
     "ResolvedFile",

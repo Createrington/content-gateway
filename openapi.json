@@ -20,7 +20,7 @@
         "tags": [
           "gateway"
         ],
-        "summary": "Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days.",
+        "summary": "Each upstream's calls this minute per pool, its 429 hold, and its daily counts of the last UTC days. A consumer\nmarked as owner sees every consumer's pools; any other sees only its own, while the minute's totals cover all.",
         "operationId": "readout",
         "parameters": [
           {
@@ -80,7 +80,7 @@
           "curseforge"
         ],
         "summary": "What `GET api.curseforge.com/v1/{path}` answers, from the cache while it is fresh.",
-        "description": "The query string goes to CurseForge as it came, and the answer comes back with CurseForge's status, content type\nand body, marked `X-Cache`. The routes of the cache table are kept for their fresh time; every other route is\nasked each time. `Cache-Control: no-cache` asks CurseForge again and keeps the new answer. A kept answer that is\nno longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails.",
+        "description": "The query string goes to CurseForge as it came, and the answer comes back with CurseForge's status, content type\nand body, marked `X-Cache`. The routes of the cache table are kept for their fresh time; every other route is\nasked each time. `Cache-Control: no-cache` asks CurseForge again and keeps the new answer. A kept answer that is\nno longer fresh is still given, marked `stale`, when the budget refuses the call or CurseForge fails, unless it is\na 404.",
         "operationId": "curseforge_get",
         "parameters": [
           {
@@ -1135,7 +1135,7 @@
           "gateway"
         ],
         "summary": "A download address for each CurseForge file.",
-        "description": "The address is CurseForge's own link, else Modrinth's copy of the file found by its SHA-1, else the file's built\naddress on CurseForge's CDN when a HEAD answers 200 with the file's size.\n\nThe files are read from the cache like `POST /v1/curseforge/mods/files`, and the CurseForge calls for the ones\nnot kept count against the budget. Modrinth answers and CDN verdicts are kept for an hour, misses for 10\nminutes. No bytes pass through the gateway: the consumer downloads from the address given. A null `source` with\n`retry` false means no source has the file; `retry` true means a source could not be asked this time. At worst\na call takes 40 s: 10 s for CurseForge, 10 s for Modrinth and 20 s for the CDN checks.",
+        "description": "The address is CurseForge's own link, else Modrinth's copy of the file found by its SHA-1, else the file's built\naddress on CurseForge's CDN when a HEAD answers 200 with the file's size.\n\nThe files are read from the cache like `POST /v1/curseforge/mods/files`, and the CurseForge calls for the ones\nnot kept count against the budget. Modrinth answers and CDN verdicts are kept for an hour, misses for 10\nminutes. No bytes pass through the gateway: the consumer downloads from the address given. A null `source` with\n`retry` false means no source has the file; `retry` true means a source could not be asked this time, or what it\nanswered about the file could not be read. At worst\na call takes 40 s: 10 s for CurseForge, 10 s for Modrinth and 20 s for the CDN checks.",
         "operationId": "resolve",
         "parameters": [
           {
@@ -1205,7 +1205,7 @@
             }
           },
           "413": {
-            "description": "The files need more CurseForge calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them",
+            "description": "The files need more CurseForge or Modrinth calls than a whole minute allows, `REQUEST_TOO_LARGE`; split them",
             "content": {
               "application/json": {
                 "schema": {
@@ -1294,17 +1294,11 @@
             "description": "What happened, in one sentence for a log line."
           },
           "pool": {
-            "type": [
-              "string",
-              "null"
-            ],
+            "type": "string",
             "description": "The pool the refused call would have drawn from, on a refused call and an unknown pool."
           },
           "retryAfterMs": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
             "description": "When the next call can go out, on a refused call. `Retry-After` carries the same in whole seconds.",
             "minimum": 0
@@ -1354,7 +1348,7 @@
           "calls": {
             "type": "integer",
             "format": "int64",
-            "description": "Calls that reached the upstream.",
+            "description": "Calls sent to the upstream, answered or not.",
             "minimum": 0
           },
           "forbidden": {
@@ -1467,7 +1461,9 @@
         "description": "What `/v1/healthz` answers: the running gateway's version and build.",
         "required": [
           "status",
-          "version"
+          "version",
+          "commit",
+          "builtAt"
         ],
         "properties": {
           "builtAt": {
@@ -1504,6 +1500,7 @@
           "component",
           "major",
           "version",
+          "released",
           "manifest"
         ],
         "properties": {
@@ -1566,6 +1563,7 @@
         "description": "One build of a loader.",
         "required": [
           "version",
+          "minecraft",
           "stable",
           "recommended"
         ],
@@ -1575,7 +1573,7 @@
               "string",
               "null"
             ],
-            "description": "The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports."
+            "description": "The Minecraft version the build is for; null for Fabric, whose loader works with every version it supports,\nand for a NeoForge build whose own version does not name one."
           },
           "recommended": {
             "type": "boolean",
@@ -1596,6 +1594,7 @@
         "description": "What `GET /v1/minecraft/loaders/{loader}/versions` answers.",
         "required": [
           "loader",
+          "minecraft",
           "versions"
         ],
         "properties": {
@@ -1646,7 +1645,9 @@
         "required": [
           "id",
           "type",
-          "releaseTime"
+          "releaseTime",
+          "javaMajor",
+          "javaComponent"
         ],
         "properties": {
           "id": {
@@ -1703,11 +1704,21 @@
           "consumer",
           "pool",
           "used",
-          "withheld"
+          "withheld",
+          "limitPerMinute"
         ],
         "properties": {
           "consumer": {
             "type": "string"
+          },
+          "limitPerMinute": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The calls this pool may make a minute, its share of the upstream's `limitPerMinute`, or null when it may make\nall of them.",
+            "minimum": 0
           },
           "pool": {
             "type": "string"
@@ -1774,6 +1785,11 @@
         "description": "What `POST /v1/resolve` answers for each file asked for.",
         "required": [
           "fileId",
+          "source",
+          "url",
+          "sha1",
+          "fileName",
+          "size",
           "retry"
         ],
         "properties": {
@@ -1870,6 +1886,7 @@
           "used",
           "withheld",
           "resetsAt",
+          "heldUntil",
           "pools",
           "days"
         ],
@@ -1879,7 +1896,7 @@
             "items": {
               "$ref": "#/components/schemas/DaySnapshot"
             },
-            "description": "The UTC days asked for, today first; a day without a single count is left out."
+            "description": "The UTC days asked for, today first, with the same pools as `pools`; a day without a single count is left out."
           },
           "heldUntil": {
             "type": [
@@ -1900,7 +1917,7 @@
             "items": {
               "$ref": "#/components/schemas/PoolSnapshot"
             },
-            "description": "Every pool of every consumer, this minute."
+            "description": "Every pool of every consumer this minute, or only the caller's own when it is not an owner."
           },
           "resetsAt": {
             "type": "string",
@@ -1930,7 +1947,7 @@
         "properties": {
           "algorithm": {
             "type": "string",
-            "description": "`sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.",
+            "description": "`sha1` (the default), kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.",
             "example": "sha1"
           },
           "hashes": {

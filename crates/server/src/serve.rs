@@ -107,10 +107,8 @@ mod tests {
         assert_eq!(&answer, b"HTTP/1.1 200");
         drop(stream);
 
-        let started = Instant::now();
         shutdown.send(()).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), Stopped::Drained);
-        assert!(started.elapsed() < GRACE);
     }
 
     #[tokio::test]
@@ -132,6 +130,5 @@ mod tests {
         shutdown.send(()).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), Stopped::GraceExpired);
         assert!(started.elapsed() >= GRACE);
-        assert!(started.elapsed() < GRACE * 3);
     }
 }

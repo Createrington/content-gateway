@@ -1,16 +1,10 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - dev
-      - main
   pull_request:
     branches:
       - dev
       - main
-  schedule:
-    - cron: "23 5 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -100,7 +94,7 @@ jobs:
       - name: Setup Rust
         uses: ./.ci/actions/setup-rust
         with:
-          cache-target: "false"
+          compiles: "false"
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -114,7 +108,7 @@ jobs:
       - name: Setup Rust
         uses: ./.ci/actions/setup-rust
         with:
-          cache-target: "false"
+          compiles: "false"
 
       - name: Rust dependency checks
         uses: ./.ci/actions/rust-deps
@@ -124,7 +118,7 @@ jobs:
     timeout-minutes: 45
     services:
       content-gateway-test-redis:
-        image: redis:8.10-alpine
+        image: redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
     env:
       CONTENT_GATEWAY_TEST_REDIS_URL: redis://content-gateway-test-redis:6379/0
     steps:

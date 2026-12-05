@@ -1,11 +1,11 @@
+export { ContentGatewayError } from "./errors.js";
+export type { BudgetedOptions, Query, RequestOptions } from "./options.js";
+export type { CacheStatus } from "./transport.js";
 export {
   ContentGateway,
-  ContentGatewayError,
   DEFAULT_TIMEOUT_MS,
   RESOLVE_TIMEOUT_MS,
   type BudgetOptions,
-  type BudgetedOptions,
-  type CacheStatus,
   type ContentGatewayOptions,
   type CurseForgeAnswer,
   type CurseForgeMethod,
@@ -15,9 +15,9 @@ export {
   type MinecraftVersionsOptions,
   type ModrinthRequest,
   type PassthroughAnswer,
+  type PassthroughMethod,
   type PassthroughOptions,
-  type Query,
-  type RequestOptions,
+  type PassthroughRequest,
   type ResolveOptions,
 } from "./client.js";
 export type {

@@ -6,6 +6,7 @@ use std::{
     str::FromStr,
 };
 
+use axum::http::HeaderValue;
 use redis::{ConnectionInfo, IntoConnectionInfo};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -48,13 +49,47 @@ pub struct Config {
     pub user_agent: String,
 }
 
-/// A process allowed to call the gateway, and the budget pools it may draw from.
+/// A process allowed to call the gateway, the budget pools it may draw from, and whether `/v1/budget` shows it
+/// every consumer or only itself.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consumer {
     pub name: String,
     pub token: Token,
-    pub pools: Vec<String>,
+    pub pools: Vec<PoolConfig>,
+    #[serde(default)]
+    pub owner: bool,
+}
+
+/// One budget pool: its name, and the percent of each upstream's minute it may spend, all of it when unset.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "PoolEntry")]
+pub struct PoolConfig {
+    pub name: String,
+    pub share: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PoolEntry {
+    Name(String),
+    Shared(SharedPool),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedPool {
+    name: String,
+    share: Option<u32>,
+}
+
+impl From<PoolEntry> for PoolConfig {
+    fn from(entry: PoolEntry) -> Self {
+        match entry {
+            PoolEntry::Name(name) => Self { name, share: None },
+            PoolEntry::Shared(SharedPool { name, share }) => Self { name, share },
+        }
+    }
 }
 
 /// A consumer's bearer token. Its `Debug` output never shows the value.
@@ -81,16 +116,18 @@ impl fmt::Debug for Token {
 
 /// The CurseForge API key. Its `Debug` output never shows the value.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ApiKey(String);
+pub struct ApiKey(HeaderValue);
 
 impl ApiKey {
-    #[cfg(test)]
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+    /// The key as a sensitive header value, or `None` when no header can carry it.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut header = HeaderValue::from_str(value).ok()?;
+        header.set_sensitive(true);
+        Some(Self(header))
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn header(&self) -> HeaderValue {
+        self.0.clone()
     }
 }
 
@@ -159,12 +196,16 @@ pub enum ConfigError {
         "{API_KEY_ENV} must be set to the CurseForge API key the gateway calls CurseForge with"
     )]
     NoApiKey,
+    #[error("{API_KEY_ENV} must be printable ASCII, which is all a header can carry")]
+    ApiKey,
     #[error("{CONSUMERS_ENV} or {TOKEN_ENV} must be set so that something can call the gateway")]
     NoConsumers,
     #[error("{CONSUMERS_ENV} and {TOKEN_ENV} are both set, set only one of them")]
     ConsumerSources,
+    #[error("{CONSUMERS_ENV} lists no consumer, so nothing could call the gateway")]
+    EmptyConsumers,
     #[error(
-        "{CONSUMERS_ENV} must be a JSON array of {{\"name\", \"token\", \"pools\"}} objects ({category} error at line {line} column {column})"
+        "{CONSUMERS_ENV} must be a JSON array of {{\"name\", \"token\", \"pools\", \"owner\"}} objects, each pool a name or {{\"name\", \"share\"}} ({category} error at line {line} column {column})"
     )]
     ConsumersJson {
         category: &'static str,
@@ -185,6 +226,14 @@ pub enum ConfigError {
     PoolName { consumer: String, pool: String },
     #[error("{CONSUMERS_ENV}: consumer {consumer:?} lists pool {pool:?} twice")]
     DuplicatePool { consumer: String, pool: String },
+    #[error(
+        "{CONSUMERS_ENV}: the share of pool {pool:?} of consumer {consumer:?} is {share}, it must be a percent from 1 to 100"
+    )]
+    PoolShare {
+        consumer: String,
+        pool: String,
+        share: u32,
+    },
     #[error("{TOKEN_ENV} must be at least {MIN_TOKEN_LENGTH} characters")]
     ShortToken,
     #[error(
@@ -271,14 +320,18 @@ impl Config {
             (None, Some(token)) => vec![Consumer {
                 name: DEFAULT_CONSUMER.to_owned(),
                 token: Token(token),
-                pools: vec![DEFAULT_POOL.to_owned()],
+                pools: vec![PoolConfig {
+                    name: DEFAULT_POOL.to_owned(),
+                    share: None,
+                }],
+                owner: true,
             }],
         };
         validate_consumers(&consumers)?;
 
         let curseforge_api_key = lookup(API_KEY_ENV)
-            .map(ApiKey)
-            .ok_or(ConfigError::NoApiKey)?;
+            .ok_or(ConfigError::NoApiKey)
+            .and_then(|key| ApiKey::parse(&key).ok_or(ConfigError::ApiKey))?;
 
         let user_agent = match [USER_AGENT_ENV, MODRINTH_USER_AGENT_ENV]
             .into_iter()
@@ -337,6 +390,9 @@ fn parse_consumers(json: &str) -> Result<Vec<Consumer>, ConfigError> {
 }
 
 fn validate_consumers(consumers: &[Consumer]) -> Result<(), ConfigError> {
+    if consumers.is_empty() {
+        return Err(ConfigError::EmptyConsumers);
+    }
     let mut names = HashSet::new();
     for (index, consumer) in consumers.iter().enumerate() {
         if !is_valid_name(&consumer.name) {
@@ -355,7 +411,7 @@ fn validate_consumers(consumers: &[Consumer]) -> Result<(), ConfigError> {
             });
         }
         let mut pools = HashSet::new();
-        for pool in &consumer.pools {
+        for PoolConfig { name: pool, share } in &consumer.pools {
             if !is_valid_name(pool) {
                 return Err(ConfigError::PoolName {
                     consumer: consumer.name.clone(),
@@ -366,6 +422,15 @@ fn validate_consumers(consumers: &[Consumer]) -> Result<(), ConfigError> {
                 return Err(ConfigError::DuplicatePool {
                     consumer: consumer.name.clone(),
                     pool: pool.clone(),
+                });
+            }
+            if let Some(share) = *share
+                && !(1..=100).contains(&share)
+            {
+                return Err(ConfigError::PoolShare {
+                    consumer: consumer.name.clone(),
+                    pool: pool.clone(),
+                    share,
                 });
             }
         }

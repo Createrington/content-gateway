@@ -22,7 +22,7 @@ use crate::{
     app::{self, Addresses, AppState, Timeouts},
     budget::DEFAULT_HISTORY_DAYS,
     clock::{Clock, SystemClock, TestClock},
-    config::{ApiKey, Config, Consumer, Token},
+    config::{ApiKey, Config, Consumer, PoolConfig, Token},
     redis_store::RedisStore,
 };
 
@@ -32,6 +32,7 @@ pub(crate) const KEY: &str = "test-curseforge-key";
 pub(crate) const USER_AGENT: &str = "test-gateway/0 (https://example.com)";
 pub(crate) const TEST_REDIS_ENV: &str = "CONTENT_GATEWAY_TEST_REDIS_URL";
 const UNREACHABLE: &str = "http://127.0.0.1:9";
+const UNREACHABLE_REDIS: &str = "redis://127.0.0.1:1";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Seen {
@@ -78,10 +79,9 @@ impl Gate {
 
 impl Mock {
     pub(crate) async fn start(
-        delay: Duration,
         answer: impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static,
     ) -> Self {
-        Self::serve(delay, None, answer).await
+        Self::serve(None, answer).await
     }
 
     pub(crate) async fn held(
@@ -99,12 +99,11 @@ impl Mock {
             gate: gate.clone(),
             held: Arc::new(held),
         };
-        let mock = Self::serve(Duration::ZERO, Some(hold), answer).await;
+        let mock = Self::serve(Some(hold), answer).await;
         (mock, Gate(gate))
     }
 
     async fn serve(
-        delay: Duration,
         hold: Option<Hold>,
         answer: impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static,
     ) -> Self {
@@ -136,7 +135,6 @@ impl Mock {
                     body: String::from_utf8(body.to_vec()).unwrap(),
                 };
                 recorded.lock().unwrap().push(seen.clone());
-                tokio::time::sleep(delay).await;
                 if let Some(hold) = hold.filter(|hold| (hold.held)(&seen)) {
                     let _closed = hold.gate.acquire().await;
                 }
@@ -176,6 +174,16 @@ pub(crate) async fn until(what: &str, condition: impl Fn() -> bool) {
     panic!("waited 5 s for {what}");
 }
 
+pub(crate) async fn until_async<F: Future<Output = bool>>(what: &str, condition: impl Fn() -> F) {
+    for _ in 0..5_000 {
+        if condition().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("waited 5 s for {what}");
+}
+
 pub(crate) fn addresses_at(base: &str) -> Addresses {
     Addresses {
         curseforge_api: format!("{base}/v1"),
@@ -192,7 +200,14 @@ pub(crate) fn consumer(name: &str, token: &str, pools: &[&str]) -> Consumer {
     Consumer {
         name: name.to_owned(),
         token: Token::new(token),
-        pools: pools.iter().map(|pool| (*pool).to_owned()).collect(),
+        pools: pools
+            .iter()
+            .map(|pool| PoolConfig {
+                name: (*pool).to_owned(),
+                share: None,
+            })
+            .collect(),
+        owner: false,
     }
 }
 
@@ -204,7 +219,7 @@ pub(crate) fn config(consumers: Vec<Consumer>, limit: u32) -> Config {
         modrinth_per_minute: limit,
         budget_history_days: DEFAULT_HISTORY_DAYS,
         redis_url: None,
-        curseforge_api_key: ApiKey::new(KEY),
+        curseforge_api_key: ApiKey::parse(KEY).unwrap(),
         user_agent: USER_AGENT.to_owned(),
     }
 }
@@ -321,6 +336,15 @@ pub(crate) async fn post_json(router: &Router, uri: &str, body: &str) -> Got {
         body,
     )
     .await
+}
+
+/// A Redis store whose address refuses every connection.
+pub(crate) fn unreachable_redis_on(clock: Arc<dyn Clock>) -> Arc<RedisStore> {
+    Arc::new(RedisStore::open(UNREACHABLE_REDIS, "content-gateway-test", clock).unwrap())
+}
+
+pub(crate) fn unreachable_redis() -> Arc<RedisStore> {
+    unreachable_redis_on(Arc::new(SystemClock))
 }
 
 pub(crate) struct TestRedis {

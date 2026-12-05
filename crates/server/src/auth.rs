@@ -8,14 +8,20 @@ use axum::{
 };
 use subtle::ConstantTimeEq;
 
-use crate::{app::AppState, config::Consumer, error::ApiError};
+use crate::{
+    app::AppState,
+    config::{Consumer, Token},
+    error::ApiError,
+};
 
 const POOL_HEADER: &str = "x-budget-pool";
 
+/// The consumer a request's token belongs to.
 #[derive(Debug, Clone)]
-struct Caller {
-    consumer: Arc<str>,
+pub struct Caller {
+    pub consumer: Arc<str>,
     pools: Arc<[Arc<str>]>,
+    pub owner: bool,
 }
 
 impl From<&Consumer> for Caller {
@@ -25,9 +31,32 @@ impl From<&Consumer> for Caller {
             pools: consumer
                 .pools
                 .iter()
-                .map(|pool| Arc::from(pool.as_str()))
+                .map(|pool| Arc::from(pool.name.as_str()))
                 .collect(),
+            owner: consumer.owner,
         }
+    }
+}
+
+impl Caller {
+    /// The caller's pools, in the order configured.
+    pub fn pools(&self) -> impl Iterator<Item = Pool> + '_ {
+        self.pools.iter().map(|name| Pool {
+            consumer: self.consumer.clone(),
+            name: name.clone(),
+        })
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or_else(ApiError::unauthorized)
     }
 }
 
@@ -50,8 +79,8 @@ pub async fn authenticate(
     next: Next,
 ) -> Response {
     let Some(caller) = bearer(request.headers())
-        .and_then(|token| find_consumer(&state.consumers, token))
-        .map(Caller::from)
+        .and_then(|token| find_caller(&state.callers, token))
+        .cloned()
     else {
         return ApiError::unauthorized().into_response();
     };
@@ -62,12 +91,8 @@ pub async fn authenticate(
 impl<S: Send + Sync> FromRequestParts<S> for Pool {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let caller = parts
-            .extensions
-            .get::<Caller>()
-            .cloned()
-            .ok_or_else(ApiError::unauthorized)?;
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let caller = Caller::from_request_parts(parts, state).await?;
         let named = parts.headers.get(POOL_HEADER);
         let pool = match named {
             None => match caller.pools.as_ref() {
@@ -97,11 +122,11 @@ fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
     (scheme.eq_ignore_ascii_case(b"bearer ") && !token.is_empty()).then_some(token)
 }
 
-fn find_consumer<'a>(consumers: &'a [Consumer], token: &[u8]) -> Option<&'a Consumer> {
+fn find_caller<'a>(callers: &'a [(Token, Caller)], token: &[u8]) -> Option<&'a Caller> {
     let mut found = None;
-    for consumer in consumers {
-        if bool::from(consumer.token.as_bytes().ct_eq(token)) {
-            found = Some(consumer);
+    for (known, caller) in callers {
+        if bool::from(known.as_bytes().ct_eq(token)) {
+            found = Some(caller);
         }
     }
     found

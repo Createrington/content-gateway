@@ -2,8 +2,9 @@ pub mod readout;
 mod redis;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    time::Duration,
 };
 
 use jiff::{Timestamp, fmt::rfc2822};
@@ -28,13 +29,19 @@ pub const DEFAULT_HISTORY_DAYS: u32 = 90;
 pub const MAX_HISTORY_DAYS: u32 = 3660;
 const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+const FLUSH_PAUSE: Duration = Duration::from_secs(1);
 
-/// Why calls were not let through: the minute's budget is spent, the upstream answered 429 and the hold has not ended,
-/// or the request needs more calls than a whole minute allows, which no retry can fix.
+/// Why calls were not let through: the minute's budget or the pool's share of it is spent, the upstream answered 429
+/// and the hold has not ended, or the request needs more calls than a whole minute allows the pool, which no retry
+/// can fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("the budget of this minute is spent, the next call can go out in {retry_after_ms} ms")]
     Spent { retry_after_ms: u64 },
+    #[error(
+        "the pool's share of this minute is spent, its next call can go out in {retry_after_ms} ms"
+    )]
+    ShareSpent { retry_after_ms: u64 },
     #[error("the upstream answered 429, every call waits {retry_after_ms} ms")]
     Hold { retry_after_ms: u64 },
     #[error("{calls} calls are more than the {limit_per_minute} a minute allows")]
@@ -47,10 +54,17 @@ enum Verdict {
     TooLarge,
     Held,
     Spent,
+    ShareSpent,
 }
 
 impl Verdict {
-    const ALL: [Self; 4] = [Self::Admitted, Self::TooLarge, Self::Held, Self::Spent];
+    const ALL: [Self; 5] = [
+        Self::Admitted,
+        Self::TooLarge,
+        Self::Held,
+        Self::Spent,
+        Self::ShareSpent,
+    ];
 
     const fn code(self) -> i64 {
         self as i64
@@ -60,17 +74,31 @@ impl Verdict {
         Self::ALL.into_iter().find(|verdict| verdict.code() == code)
     }
 
-    fn reached(calls: u32, limit: u32, held_until_ms: u64, used: u32, now: u64) -> Self {
-        if calls > limit {
+    fn reached(calls: u32, limits: Limits, held_until_ms: u64, used: Used, now: u64) -> Self {
+        if calls > limits.pool {
             Self::TooLarge
         } else if held_until_ms > now {
             Self::Held
-        } else if used.saturating_add(calls) > limit {
+        } else if used.all.saturating_add(calls) > limits.all {
             Self::Spent
+        } else if used.pool.saturating_add(calls) > limits.pool {
+            Self::ShareSpent
         } else {
             Self::Admitted
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    all: u32,
+    pool: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Used {
+    all: u32,
+    pool: u32,
 }
 
 /// Counts and caps the calls every consumer makes on one upstream, in memory and in Redis when configured.
@@ -79,6 +107,7 @@ pub struct Budget {
     history_days: u32,
     upstream: upstream::Source,
     pools: Vec<Pool>,
+    shares: HashMap<Pool, u32>,
     clock: Arc<dyn Clock>,
     memory: Arc<Mutex<Counts>>,
     redis: Option<Arc<Shared>>,
@@ -93,7 +122,8 @@ struct Counts {
     pools: HashMap<Pool, MinuteCounts>,
     held_until_ms: u64,
     told_spent: bool,
-    days: BTreeMap<String, HashMap<Pool, DayCounts>>,
+    told_share_spent: HashSet<Pool>,
+    days: BTreeMap<u64, HashMap<Pool, DayCounts>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +135,7 @@ struct MinuteCounts {
 /// What one pool did on one UTC day.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub struct DayCounts {
-    /// Calls that reached the upstream.
+    /// Calls sent to the upstream, answered or not.
     pub calls: u64,
     /// Requests answered without a call: from the cache, or by joining a call already in flight.
     pub hits: u64,
@@ -131,9 +161,10 @@ impl Budget {
             history_days: DEFAULT_HISTORY_DAYS,
             upstream,
             pools: pools.into_iter().collect(),
+            shares: HashMap::new(),
             clock,
             memory: Arc::default(),
-            redis: redis.map(|store| Arc::new(Shared::new(store, upstream.namespace()))),
+            redis: redis.map(|store| Arc::new(Shared::new(store, upstream))),
             flush: OnceLock::new(),
         }
     }
@@ -144,14 +175,46 @@ impl Budget {
         self
     }
 
+    /// The UTC days of daily counts kept.
+    pub fn history_days(&self) -> u32 {
+        self.history_days
+    }
+
+    /// Lets each pool given spend only its percent of the minute, 1 to 100.
+    pub fn sharing(mut self, shares: impl IntoIterator<Item = (Pool, u32)>) -> Self {
+        self.shares = shares.into_iter().collect();
+        self
+    }
+
+    /// Whether a whole minute allows `pool` `calls` calls.
+    pub fn fits_a_minute(&self, pool: &Pool, calls: u32) -> bool {
+        calls <= self.limits(pool).pool
+    }
+
+    fn limits(&self, pool: &Pool) -> Limits {
+        let all = self.limit_per_minute;
+        let pool = self.shares.get(pool).map_or(all, |share| {
+            let part = u64::from(all) * u64::from(*share) / 100;
+            u32::try_from(part).unwrap_or(all).clamp(1, all)
+        });
+        Limits { all, pool }
+    }
+
+    fn pool_limit(&self, pool: &Pool) -> Option<u32> {
+        self.shares
+            .contains_key(pool)
+            .then(|| self.limits(pool).pool)
+    }
+
     /// Reserves `calls` upstream calls for one request, all or none.
     pub async fn admit(&self, pool: &Pool, calls: u32) -> Result<(), Refusal> {
         if calls == 0 {
             return Ok(());
         }
         let now = self.clock.now_ms();
+        let limits = self.limits(pool);
         let decided = match &self.redis {
-            Some(redis) => self.admit_in_redis(redis, pool, calls, now).await,
+            Some(redis) => self.admit_in_redis(redis, pool, calls, limits, now).await,
             None => None,
         };
         let (verdict, held_until_ms, first_spent) = {
@@ -163,9 +226,12 @@ impl Budget {
                 }
                 None => Verdict::reached(
                     calls,
-                    self.limit_per_minute,
+                    limits,
                     state.held_until_ms,
-                    state.used,
+                    Used {
+                        all: state.used,
+                        pool: state.pools.get(pool).map_or(0, |counts| counts.used),
+                    },
                     now,
                 ),
             };
@@ -173,15 +239,18 @@ impl Budget {
             if verdict != Verdict::Admitted {
                 state.day(now, pool, self.history_days).withheld += u64::from(calls);
             }
-            let first_spent =
-                verdict == Verdict::Spent && !std::mem::replace(&mut state.told_spent, true);
+            let first_spent = match verdict {
+                Verdict::Spent => !std::mem::replace(&mut state.told_spent, true),
+                Verdict::ShareSpent => state.told_share_spent.insert(pool.clone()),
+                _ => false,
+            };
             (verdict, state.held_until_ms, first_spent)
         };
         let refusal = match verdict {
             Verdict::Admitted => return Ok(()),
             Verdict::TooLarge => Refusal::TooLarge {
                 calls,
-                limit_per_minute: self.limit_per_minute,
+                limit_per_minute: limits.pool,
             },
             Verdict::Held => Refusal::Hold {
                 retry_after_ms: held_until_ms.saturating_sub(now),
@@ -198,6 +267,21 @@ impl Budget {
                     );
                 }
                 Refusal::Spent {
+                    retry_after_ms: wait_ms,
+                }
+            }
+            Verdict::ShareSpent => {
+                let wait_ms = (now / MINUTE_MS + 1) * MINUTE_MS - now;
+                if first_spent {
+                    tracing::warn!(
+                        upstream = self.upstream.name(),
+                        %pool,
+                        limit = limits.pool,
+                        wait_ms,
+                        "the pool's share of this minute is spent, its calls wait for the next minute"
+                    );
+                }
+                Refusal::ShareSpent {
                     retry_after_ms: wait_ms,
                 }
             }
@@ -233,18 +317,10 @@ impl Budget {
         };
         self.write_days_soon();
         let mut held_until_ms = started?;
-        if let Some(redis) = &self.redis {
-            let mut invocation = redis.hold.key(redis.hold_key());
-            invocation.arg(held_until_ms).arg(now);
-            let stored = redis
-                .store
-                .run(|mut connection| async move {
-                    invocation.invoke_async::<u64>(&mut connection).await
-                })
-                .await;
-            if let Some(stored) = stored {
-                held_until_ms = self.lock(now).keep_later_hold(stored);
-            }
+        if let Some(redis) = &self.redis
+            && let Some(stored) = redis.keep_hold(held_until_ms, now).await
+        {
+            held_until_ms = self.lock(now).keep_later_hold(stored);
         }
         let wait_ms = held_until_ms.saturating_sub(now);
         tracing::warn!(
@@ -295,6 +371,7 @@ impl Budget {
                     redis
                         .write_days(&memory, &*clock, history_days, false)
                         .await;
+                    tokio::time::sleep(FLUSH_PAUSE).await;
                 }
             });
             flush
@@ -310,6 +387,7 @@ impl Budget {
             state.used = 0;
             state.withheld = 0;
             state.told_spent = false;
+            state.told_share_spent.clear();
             state.pools.clear();
         }
         state
@@ -318,13 +396,13 @@ impl Budget {
 
 impl Counts {
     fn day(&mut self, now: u64, pool: &Pool, history_days: u32) -> &mut DayCounts {
-        let date = utc_date(now);
-        if !self.days.contains_key(&date) {
-            let oldest = utc_date(now.saturating_sub((u64::from(history_days) - 1) * DAY_MS));
+        let today = now / DAY_MS;
+        if !self.days.contains_key(&today) {
+            let oldest = today.saturating_sub(u64::from(history_days) - 1);
             self.days.retain(|kept, _| *kept >= oldest);
         }
         self.days
-            .entry(date)
+            .entry(today)
             .or_default()
             .entry(pool.clone())
             .or_default()
@@ -342,6 +420,23 @@ impl Counts {
         };
         *pool_count = pool_count.saturating_add(calls);
         *count = count.saturating_add(calls);
+    }
+
+    fn minute_fields(&self) -> Vec<(String, u32)> {
+        let pools = self.pools.iter().flat_map(|(pool, counts)| {
+            [
+                (format!("used:{pool}"), counts.used),
+                (format!("withheld:{pool}"), counts.withheld),
+            ]
+        });
+        [
+            ("used".to_owned(), self.used),
+            ("withheld".to_owned(), self.withheld),
+        ]
+        .into_iter()
+        .chain(pools)
+        .filter(|(_, count)| *count > 0)
+        .collect()
     }
 
     fn keep_later_hold(&mut self, until_ms: u64) -> u64 {

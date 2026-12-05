@@ -221,8 +221,11 @@ fn needs_a_curseforge_api_key_and_keeps_it_out_of_debug_output() {
             Err(ConfigError::NoApiKey)
         );
     }
+    let unsendable = config_with_token(&[(API_KEY_ENV, "se\ncret")]).unwrap_err();
+    assert_eq!(unsendable, ConfigError::ApiKey);
+    assert!(!unsendable.to_string().contains("cret"));
     let config = config_with_token(&[]).unwrap();
-    assert_eq!(config.curseforge_api_key.as_str(), API_KEY);
+    assert_eq!(config.curseforge_api_key.header(), API_KEY);
     assert!(!format!("{config:?}").contains(API_KEY));
 }
 
@@ -234,7 +237,11 @@ fn a_single_token_is_one_consumer_with_one_pool() {
         vec![Consumer {
             name: DEFAULT_CONSUMER.to_owned(),
             token: Token::new(TOKEN),
-            pools: vec![DEFAULT_POOL.to_owned()],
+            pools: vec![PoolConfig {
+                name: DEFAULT_POOL.to_owned(),
+                share: None,
+            }],
+            owner: true,
         }]
     );
 }
@@ -248,8 +255,57 @@ fn reads_consumers_with_their_pools() {
     let config = consumers_from(&json).unwrap();
     assert_eq!(config.consumers.len(), 2);
     assert_eq!(config.consumers[0].name, "app-prod");
-    assert_eq!(config.consumers[0].pools, ["launcher", "app"]);
+    let pools: Vec<&str> = config.consumers[0]
+        .pools
+        .iter()
+        .map(|pool| pool.name.as_str())
+        .collect();
+    assert_eq!(pools, ["launcher", "app"]);
     assert_eq!(config.consumers[1].token, Token::new(OTHER_TOKEN));
+    assert!(config.consumers.iter().all(|consumer| !consumer.owner));
+}
+
+#[test]
+fn reads_an_owner_and_pools_with_a_share() {
+    let json = format!(
+        r#"[{{"name":"app","token":"{TOKEN}","owner":true,
+              "pools":["launcher",{{"name":"jobs","share":25}},{{"name":"app"}}]}}]"#
+    );
+    let config = consumers_from(&json).unwrap();
+    let consumer = &config.consumers[0];
+    assert!(consumer.owner);
+    let pools: Vec<(&str, Option<u32>)> = consumer
+        .pools
+        .iter()
+        .map(|pool| (pool.name.as_str(), pool.share))
+        .collect();
+    assert_eq!(
+        pools,
+        [("launcher", None), ("jobs", Some(25)), ("app", None)]
+    );
+}
+
+#[test]
+fn a_share_outside_one_to_a_hundred_percent_is_refused() {
+    for share in [0, 101] {
+        let json = format!(
+            r#"[{{"name":"app","token":"{TOKEN}","pools":[{{"name":"jobs","share":{share}}}]}}]"#
+        );
+        assert_eq!(
+            consumers_from(&json),
+            Err(ConfigError::PoolShare {
+                consumer: "app".to_owned(),
+                pool: "jobs".to_owned(),
+                share,
+            })
+        );
+    }
+    let json =
+        format!(r#"[{{"name":"app","token":"{TOKEN}","pools":[{{"name":"jobs","cap":5}}]}}]"#);
+    assert!(matches!(
+        consumers_from(&json),
+        Err(ConfigError::ConsumersJson { .. })
+    ));
 }
 
 #[test]
@@ -260,6 +316,12 @@ fn needs_exactly_one_way_of_naming_consumers() {
         config_from(&[(CONSUMERS_ENV, &json), (TOKEN_ENV, TOKEN)]),
         Err(ConfigError::ConsumerSources)
     );
+}
+
+#[test]
+fn a_consumer_list_without_a_consumer_is_refused() {
+    assert_eq!(consumers_from("[]"), Err(ConfigError::EmptyConsumers));
+    assert_eq!(consumers_from(" [ ] "), Err(ConfigError::EmptyConsumers));
 }
 
 #[test]
@@ -430,7 +492,7 @@ fn trims_every_value() {
         (config.budget_per_minute, config.budget_history_days),
         (100, 30)
     );
-    assert_eq!(config.curseforge_api_key.as_str(), "key");
+    assert_eq!(config.curseforge_api_key.header(), "key");
     assert_eq!(config.user_agent, "my-app/1.0");
     assert_eq!(
         config_from(&[(TOKEN_ENV, " too-short ")]),
@@ -458,6 +520,7 @@ fn every_message_names_its_variable() {
                 .to_string(),
         ),
         (CONSUMERS_ENV, consumers("{")),
+        (CONSUMERS_ENV, consumers("[]")),
         (USER_AGENT_ENV, invalid(&[(USER_AGENT_ENV, "a\tb")])),
         (
             TOKEN_ENV,

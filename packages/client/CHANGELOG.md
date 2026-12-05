@@ -1,5 +1,26 @@
 # @createrington/content-gateway-client
 
+## 0.5.0
+
+### Minor Changes
+
+- 7d3cf6e: The generated types mark the fields the gateway always sends as required: `x: T | null` instead of `x?: T | null` on `ResolvedFile`, `Health`, `JavaRuntime`, `LoaderVersions`, `LoaderVersion`, `MinecraftVersionDetails`, `UpstreamBudget.heldUntil` and `PoolSnapshot.limitPerMinute`. Code that builds these objects, such as a test fake, now has to give every field. `ApiError`'s `pool` and `retryAfterMs` are optional and never null, as the gateway sends them.
+- 29a2937: - The `fetch` given in the options is called as a plain function, so `new ContentGateway({ fetch: window.fetch })` no longer fails with "Illegal invocation" in a browser or a Worker.
+  - `body: null` means no body, as in the Python client: `curseforge(path, { body: null })` sends a `GET`, and `{ method: "POST", body: null }` a `POST` without one.
+  - `modrinthVersionFile()` and `modrinthVersionFiles()` take `BudgetedOptions`: a query would have made the gateway skip its per-hash cache.
+  - `curseforgeModSchema.classId` is `nullish()`, as CurseForge documents it, so one such project no longer fails a whole `POST mods` parse.
+  - `javaRuntime()` throws a `TypeError` before sending when given neither or both of `major` and `component`.
+  - A fractional `retryAfterMs` is rounded up, as the Python client does, so a retry never comes early.
+  - `ContentGatewayError` carries the answer's `body` and `headers`, such as CurseForge's failure that `resolve()` passes on.
+  - The wait for a refusal to end is measured with `performance.now()`, so a change of the wall clock does not lengthen or cut it.
+  - `PassthroughRequest` and `PassthroughMethod` are the names of the passthrough options, `curseforge()` and `modrinth()` both answer `PassthroughAnswer`; `CurseForgeRequest`, `CurseForgeMethod`, `CurseForgeAnswer` and `ModrinthRequest` stay as aliases.
+  - `exports` has `./package.json`. The README names the 1000-id caps of the batch routes, that `413 REQUEST_TOO_LARGE` and an upstream's `503` are never waited out, and that zod is needed on import.
+- 20fca57: `budget()` gives each pool's `limitPerMinute`, its share of the minute, or null when the pool may spend all of it. A consumer that is not an owner gets only its own pools.
+
+### Patch Changes
+
+- 524979b: Document the gateway's real limits beside the timeout: 12 s in all for the version routes, 10 s for CurseForge and Modrinth, 40 s for `resolve`. The generated types say that `resolve` answers 413 also when Modrinth needs too many calls, and that a NeoForge build can name no Minecraft version.
+
 ## 0.4.0
 
 ### Minor Changes

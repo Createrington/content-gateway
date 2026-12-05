@@ -1,5 +1,5 @@
 name: Repository checks
-description: Formatting, the written rules (scripts/check-repo.mjs), commit subjects on a pull request, the Python client's version against the release on main, and actionlint with shellcheck over the workflows. Runs after the setup action, on a checkout with the full history.
+description: Formatting, the written rules (scripts/check-repo.mjs), commit subjects on a pull request, the Python client's version against the release on main, and actionlint with shellcheck over the workflows, the composite actions and the shell scripts. Runs after the setup action, on a checkout with the full history.
 
 inputs:
   actionlint-version:
@@ -7,7 +7,7 @@ inputs:
     # renovate: datasource=github-releases depName=rhysd/actionlint extractVersion=^v(?<version>.+)$
     default: "1.7.12"
   shellcheck-version:
-    description: The shellcheck version to install when the runner has none
+    description: The shellcheck version to install, in place of any the runner has
     # renovate: datasource=github-releases depName=koalaman/shellcheck extractVersion=^v(?<version>.+)$
     default: "0.11.0"
 
@@ -58,16 +58,15 @@ runs:
         curl -fsSL --retry 3 -O "$base/$archive" -O "$base/actionlint_${ACTIONLINT_VERSION}_checksums.txt"
         grep -F " $archive" "actionlint_${ACTIONLINT_VERSION}_checksums.txt" | sha256sum -c -
         tar -xzf "$archive" -C "$bin" actionlint
-        if ! command -v shellcheck > /dev/null; then
-          curl -fsSL --retry 3 "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.xz" \
-            | tar -xJ --strip-components=1 -C "$bin" "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
-        fi
+        curl -fsSL --retry 3 "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.xz" \
+          | tar -xJ --strip-components=1 -C "$bin" "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
         echo "$bin" >> "$GITHUB_PATH"
 
-    - name: Lint the workflows and shell scripts
+    - name: Lint the workflows, the composite actions and the shell scripts
       shell: bash
       run: |
         shellcheck --version
         actionlint -version
         actionlint .gitea/workflows/*.yml .github/workflows/*.yml
+        node scripts/lint-composites.mjs
         shellcheck .gitea/scripts/*.sh scripts/*.sh

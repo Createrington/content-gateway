@@ -1,29 +1,33 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router, middleware,
+    Router,
+    body::Bytes,
+    http::Method,
+    middleware,
     routing::{get, post},
 };
 
 use crate::{
-    auth::{self, Pool},
-    budget::{self, Budget},
+    auth::{self, Caller, Pool},
+    budget::{self, Budget, Refusal},
     cache::AnswerCache,
     clock::Clock,
-    config::{Config, Consumer},
+    config::{Config, Token},
     curseforge::{self, CURSEFORGE_API},
     error::ApiError,
     health,
+    load::{LoadFailure, Loads},
     modrinth::{self, MODRINTH_API},
     openapi,
     redis_store::RedisStore,
     resolve::{self, CURSEFORGE_CDN, Cdn},
-    upstream::{Source, Upstream},
+    upstream::{Answer, Source, Upstream},
     versions::{self, FABRIC_META, FORGE_FILES, MOJANG_META, Meta, NEOFORGE_MAVEN},
 };
 
 pub struct AppState {
-    pub consumers: Vec<Consumer>,
+    pub callers: Vec<(Token, Caller)>,
     /// The budget of calls on the CurseForge key.
     pub curseforge_budget: Budget,
     /// The budget of calls to Modrinth.
@@ -33,6 +37,7 @@ pub struct AppState {
     pub cdn: Cdn,
     pub meta: Meta,
     pub cache: AnswerCache,
+    pub loads: Loads,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -51,6 +56,58 @@ impl AppState {
         }
     }
 
+    /// Admits one call of `pool` to `source` and sends it, or the budget's refusal when no call went out.
+    pub async fn call(
+        &self,
+        source: Source,
+        pool: &Pool,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Bytes,
+    ) -> Result<Result<Answer, LoadFailure>, Refusal> {
+        self.budget_of(source).admit(pool, 1).await?;
+        Ok(self
+            .send_recorded(source, pool, method, path, query, body)
+            .await)
+    }
+
+    /// Sends one call the budget of `source` already admitted and records it. A 429 comes back as the hold it starts.
+    pub async fn send_recorded(
+        &self,
+        source: Source,
+        pool: &Pool,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Bytes,
+    ) -> Result<Answer, LoadFailure> {
+        let budget = self.budget_of(source);
+        match self
+            .upstream_of(source)
+            .send(method, path, query, body)
+            .await
+        {
+            Ok(sent) => {
+                let hold = budget
+                    .record(
+                        pool,
+                        Some(sent.answer.status.as_u16()),
+                        sent.retry_after.as_deref(),
+                    )
+                    .await;
+                match hold {
+                    Some(hold) => Err(LoadFailure::Refused(hold)),
+                    None => Ok(sent.answer),
+                }
+            }
+            Err(failure) => {
+                budget.record(pool, None, None).await;
+                Err(LoadFailure::Upstream(failure))
+            }
+        }
+    }
+
     pub fn new(
         config: &Config,
         addresses: &Addresses,
@@ -58,17 +115,27 @@ impl AppState {
         clock: Arc<dyn Clock>,
         redis: Option<Arc<RedisStore>>,
     ) -> reqwest::Result<Self> {
-        let pools: Vec<Pool> = config
+        let callers: Vec<(Token, Caller)> = config
             .consumers
             .iter()
-            .flat_map(|consumer| {
-                let name: Arc<str> = consumer.name.as_str().into();
-                consumer.pools.iter().map(move |pool| Pool {
-                    consumer: name.clone(),
-                    name: pool.as_str().into(),
-                })
+            .map(|consumer| (consumer.token.clone(), Caller::from(consumer)))
+            .collect();
+        let configured: Vec<(Pool, Option<u32>)> = config
+            .consumers
+            .iter()
+            .zip(&callers)
+            .flat_map(|(consumer, (_, caller))| {
+                caller
+                    .pools()
+                    .zip(consumer.pools.iter().map(|pool| pool.share))
             })
             .collect();
+        let pools: Vec<Pool> = configured.iter().map(|(pool, _)| pool.clone()).collect();
+        let shares = || {
+            configured
+                .iter()
+                .filter_map(|(pool, share)| Some((pool.clone(), (*share)?)))
+        };
         Ok(Self {
             curseforge_budget: Budget::new(
                 Source::CurseForge,
@@ -77,7 +144,8 @@ impl AppState {
                 clock.clone(),
                 redis.clone(),
             )
-            .keeping_days(config.budget_history_days),
+            .keeping_days(config.budget_history_days)
+            .sharing(shares()),
             modrinth_budget: Budget::new(
                 Source::Modrinth,
                 config.modrinth_per_minute,
@@ -85,7 +153,8 @@ impl AppState {
                 clock.clone(),
                 redis.clone(),
             )
-            .keeping_days(config.budget_history_days),
+            .keeping_days(config.budget_history_days)
+            .sharing(shares()),
             curseforge: Upstream::new(
                 Source::CurseForge,
                 &addresses.curseforge_api,
@@ -113,10 +182,12 @@ impl AppState {
                 &addresses.fabric_meta,
                 &config.user_agent,
                 timeouts.meta,
+                timeouts.meta_wait,
             )?,
             cache: AnswerCache::new(redis),
+            loads: Loads::default(),
             clock,
-            consumers: config.consumers.clone(),
+            callers,
         })
     }
 }
@@ -146,7 +217,8 @@ impl Default for Addresses {
     }
 }
 
-/// How long each upstream client waits for an answer, and how long `resolve` waits for all its CDN checks.
+/// How long each upstream client waits for an answer, how long `resolve` waits for all its CDN checks, and how long a
+/// version route waits for all its sources.
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
     pub curseforge: Duration,
@@ -154,6 +226,7 @@ pub struct Timeouts {
     pub cdn: Duration,
     pub cdn_wait: Duration,
     pub meta: Duration,
+    pub meta_wait: Duration,
 }
 
 impl Default for Timeouts {
@@ -164,6 +237,7 @@ impl Default for Timeouts {
             cdn: resolve::CDN_TIMEOUT,
             cdn_wait: resolve::CDN_WAIT,
             meta: versions::TIMEOUT,
+            meta_wait: versions::WAIT,
         }
     }
 }
@@ -266,6 +340,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_budget_shows_an_owner_every_consumer_and_the_others_only_themselves() {
+        const SANDBOX_TOKEN: &str = "sandbox-token-0123456789abcdef012345";
+        let owner = crate::config::Consumer {
+            owner: true,
+            ..consumer("app", TOKEN, &["launcher"])
+        };
+        let state = test_state(vec![owner, consumer("sandbox", SANDBOX_TOKEN, &["jobs"])]);
+        for (consumer, pool) in [("app", "launcher"), ("sandbox", "jobs")] {
+            state.curseforge_budget.record_hit(&Pool {
+                consumer: consumer.into(),
+                name: pool.into(),
+            });
+        }
+        let router = router(state);
+        let consumers_seen = |token: &str| {
+            let request = Request::get("/v1/budget")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let body = call(&router, request).await.json();
+                let budget = &body["curseforge"];
+                let pools: Vec<Value> = budget["pools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|pool| pool["consumer"].clone())
+                    .collect();
+                let days: Vec<Value> = budget["days"][0]["pools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|pool| pool["consumer"].clone())
+                    .collect();
+                (pools, days)
+            }
+        };
+        let everyone = vec![Value::from("app"), Value::from("sandbox")];
+        assert_eq!(consumers_seen(TOKEN).await, (everyone.clone(), everyone));
+        let itself = vec![Value::from("sandbox")];
+        assert_eq!(
+            consumers_seen(SANDBOX_TOKEN).await,
+            (itself.clone(), itself)
+        );
+    }
+
+    #[tokio::test]
     async fn the_budget_needs_a_token() {
         let (status, _, _) = get("/v1/budget", false).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -286,7 +408,6 @@ mod tests {
             assert_eq!(budget["heldUntil"], Value::Null, "{upstream}");
             assert_eq!(budget["pools"][0]["consumer"], "app", "{upstream}");
             assert_eq!(budget["pools"][1]["pool"], "app", "{upstream}");
-            assert_eq!(budget.get("source"), None, "{upstream}");
         }
     }
 
@@ -298,6 +419,11 @@ mod tests {
         assert_eq!(body["historyDays"], 90);
         assert_eq!(body["curseforge"]["days"], Value::Array(Vec::new()));
 
+        for days in ["4294967296", "99999999999999999999999"] {
+            let (status, _, _) = get(&format!("/v1/budget?days={days}"), true).await;
+            assert_eq!(status, StatusCode::OK, "{days}");
+        }
+
         for query in ["days=0", "days=-1", "days=many", "days="] {
             let (status, _, body) = get(&format!("/v1/budget?{query}"), true).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
@@ -308,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_config_gives_each_client_its_address_key_and_user_agent_and_sets_the_budgets() {
-        let mock = Mock::start(Duration::ZERO, |_, seen| {
+        let mock = Mock::start(|_, seen| {
             match (seen.method.as_str(), seen.uri.as_str()) {
                 ("POST", "/curseforge/mods/files") => reply(
                     200,

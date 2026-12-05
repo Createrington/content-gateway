@@ -2,8 +2,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::{
     body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, Method, Uri},
+    extract::State,
+    http::Method,
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -13,12 +13,15 @@ use utoipa::ToSchema;
 use crate::{
     app::AppState,
     auth::Pool,
-    cache::{Answer, Entry},
+    cache::Entry,
     clock::{DAY_MS, HOUR_MS, MINUTE_MS},
     error::ApiError,
+    ids::{SHA1_LENGTH, distinct, sha1_of},
+    keys,
     load::{self, PerId},
-    passthrough::{self, Freshness, SHA1_LENGTH, fresh, sha1_of},
-    upstream::Source,
+    passthrough::{self, Freshness, Keeping, Request, Routes, fresh},
+    reply,
+    upstream::{Answer, Source},
 };
 
 pub const MODRINTH_API: &str = "https://api.modrinth.com/v2";
@@ -27,8 +30,7 @@ const MOST_HASHES: usize = 1000;
 const FOUND_MS: u64 = HOUR_MS;
 const NOT_FOUND_MS: u64 = 10 * MINUTE_MS;
 
-/// The cache table of the Modrinth routes.
-pub fn freshness(segments: &[&str]) -> Option<Freshness> {
+fn freshness(segments: &[&str]) -> Option<Freshness> {
     match segments {
         ["search"] => fresh(5 * MINUTE_MS, None),
         ["tag", _] => fresh(DAY_MS, None),
@@ -45,8 +47,7 @@ pub fn freshness(segments: &[&str]) -> Option<Freshness> {
     }
 }
 
-/// Whether a `version_file/{hash}` query asks for SHA-1, which is the lookup the gateway keeps per hash.
-pub fn sha1_query(query: Option<&str>) -> bool {
+fn sha1_query(query: Option<&str>) -> bool {
     match query.filter(|query| !query.is_empty()) {
         None => true,
         Some(query) => query
@@ -55,37 +56,23 @@ pub fn sha1_query(query: Option<&str>) -> bool {
     }
 }
 
-/// Whether a `version_files` body asks for SHA-1 (or nothing), the lookup kept per hash.
-pub fn sha1_body(body: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct Algorithm {
-        algorithm: Option<String>,
-    }
-    serde_json::from_slice::<Algorithm>(body).map_or(true, |asked| {
-        asked
-            .algorithm
-            .is_none_or(|algorithm| algorithm.eq_ignore_ascii_case("sha1"))
-    })
-}
-
 /// The body of `POST /v1/modrinth/version_files`.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct VersionFilesRequest {
     /// SHA-1 hashes of the wanted files, 40 hex digits each, up to 1000.
     #[schema(example = json!(["3e1dd9fb5ea2f0dd4ffcc2b1a7d0bb1a1a9d6a8e"]))]
-    pub hashes: Vec<String>,
-    /// `sha1`, kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
-    #[serde(default = "sha1")]
-    #[schema(example = "sha1")]
-    #[expect(
-        dead_code,
-        reason = "documents the body; `sha1_body` reads the algorithm"
-    )]
-    pub algorithm: String,
+    hashes: Vec<String>,
+    /// `sha1` (the default), kept per hash. Any other algorithm sends the body to Modrinth as it came, uncached.
+    #[schema(example = "sha1", nullable = false)]
+    algorithm: Option<String>,
 }
 
-fn sha1() -> String {
-    "sha1".to_owned()
+impl VersionFilesRequest {
+    fn sha1(&self) -> bool {
+        self.algorithm
+            .as_deref()
+            .is_none_or(|algorithm| algorithm.eq_ignore_ascii_case("sha1"))
+    }
 }
 
 /// Modrinth's version of the file with each lowercase SHA-1, kept per hash and asked for with `POST version_files`.
@@ -99,7 +86,7 @@ impl PerId for VersionFiles {
     const KNOWS_NONE_AS_404: bool = false;
 
     fn key(self, hash: &String) -> String {
-        format!("modrinth:sha1:{hash}")
+        keys::modrinth_sha1(hash)
     }
 
     fn path(self) -> &'static str {
@@ -118,7 +105,7 @@ impl PerId for VersionFiles {
             versions
                 .into_iter()
                 .map(|(hash, version)| {
-                    let version = answer.body.slice_ref(version.get().as_bytes());
+                    let version = Bytes::copy_from_slice(version.get().as_bytes());
                     let mut entry = Entry::new(Answer::json(version.clone()), now_ms, FOUND_MS);
                     entry.row = Some(version);
                     (hash.to_ascii_lowercase(), entry)
@@ -129,6 +116,49 @@ impl PerId for VersionFiles {
 
     fn not_found_ms(self) -> u64 {
         NOT_FOUND_MS
+    }
+}
+
+struct Api;
+
+impl Routes for Api {
+    const SOURCE: Source = Source::Modrinth;
+
+    async fn special(
+        state: &Arc<AppState>,
+        request: &Request,
+        segments: &[&str],
+    ) -> Option<Response> {
+        let (pool, forced) = (request.pool.clone(), request.forced());
+        match (request.method.clone(), segments) {
+            (Method::POST, ["version_files"]) if !request.has_query() => {
+                match serde_json::from_slice::<VersionFilesRequest>(&request.body) {
+                    Ok(asked) if asked.sha1() => {
+                        Some(version_files(state.clone(), pool, asked.hashes, forced).await)
+                    }
+                    Ok(_) => None,
+                    Err(_) => Some(
+                        ApiError::invalid_body(
+                            "a JSON object with `hashes`, a list of SHA-1 hashes",
+                        )
+                        .into_response(),
+                    ),
+                }
+            }
+            (Method::GET, ["version_file", hash]) if sha1_query(request.query()) => {
+                Some(version_file(state.clone(), pool, hash, forced).await)
+            }
+            _ => None,
+        }
+    }
+
+    fn keeping(segments: &[&str], _: Option<&str>) -> Option<Keeping> {
+        Some(Keeping {
+            freshness: freshness(segments)?,
+            key: None,
+            row_of: None,
+            owned: None,
+        })
     }
 }
 
@@ -163,24 +193,9 @@ impl PerId for VersionFiles {
 )]
 pub async fn passthrough_get(
     State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    pool: Pool,
-    uri: Uri,
-    headers: HeaderMap,
+    request: passthrough::Request,
 ) -> Response {
-    passthrough::passthrough(
-        state,
-        Source::Modrinth,
-        passthrough::Request {
-            path,
-            pool,
-            method: Method::GET,
-            uri,
-            headers,
-            body: Bytes::new(),
-        },
-    )
-    .await
+    passthrough::answer::<Api>(state, request).await
 }
 
 /// What `POST api.modrinth.com/v2/{path}` answers to this body.
@@ -214,71 +229,48 @@ pub async fn passthrough_get(
 )]
 pub async fn passthrough_post(
     State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    pool: Pool,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: passthrough::Request,
 ) -> Response {
-    passthrough::passthrough(
-        state,
-        Source::Modrinth,
-        passthrough::Request {
-            path,
-            pool,
-            method: Method::POST,
-            uri,
-            headers,
-            body,
-        },
-    )
-    .await
+    passthrough::answer::<Api>(state, request).await
 }
 
-/// The answer to `GET version_file/{hash}` from the per-hash cache.
-pub async fn version_file(state: Arc<AppState>, pool: Pool, hash: &str, forced: bool) -> Response {
+async fn version_file(state: Arc<AppState>, pool: Pool, hash: &str, forced: bool) -> Response {
     let Some(hash) = sha1_of(hash) else {
         return ApiError::invalid_hash().into_response();
     };
     let given = match load::rows(&state, &pool, VersionFiles, vec![hash], forced).await {
         Ok(given) => given,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::Modrinth),
+        Err(failure) => return reply::failed(failure, &pool, Source::Modrinth),
     };
     match given.value.into_iter().next() {
-        Some((_, version)) => passthrough::respond(&Answer::json(version), given.cache),
-        None => passthrough::respond(&Answer::not_found(), given.cache),
+        Some((_, version)) => reply::respond(&Answer::json(version), given.cache),
+        None => reply::respond(&Answer::not_found(), given.cache),
     }
 }
 
-/// The answer to `POST version_files` from the per-hash cache: the versions found, keyed by lowercase hash.
-pub async fn version_files(
+async fn version_files(
     state: Arc<AppState>,
     pool: Pool,
-    body: &[u8],
+    hashes: Vec<String>,
     forced: bool,
 ) -> Response {
-    let Ok(request) = serde_json::from_slice::<VersionFilesRequest>(body) else {
-        return ApiError::invalid_body("a JSON object with `hashes`, a list of SHA-1 hashes")
-            .into_response();
-    };
-    if request.hashes.is_empty() {
+    if hashes.is_empty() {
         return ApiError::invalid_body("`hashes` must list at least one SHA-1").into_response();
     }
-    let Some(hashes) = request
-        .hashes
+    let Some(hashes) = hashes
         .iter()
         .map(|hash| sha1_of(hash))
         .collect::<Option<Vec<String>>>()
     else {
         return ApiError::invalid_hash().into_response();
     };
-    let Some(hashes) = load::distinct(hashes, MOST_HASHES) else {
+    let Some(hashes) = distinct(hashes, MOST_HASHES) else {
         return ApiError::invalid_body(&format!("`hashes` may list at most {MOST_HASHES} SHA-1s"))
             .into_response();
     };
     let given = match load::rows(&state, &pool, VersionFiles, hashes, forced).await {
         Ok(given) => given,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::Modrinth),
+        Err(failure) => return reply::failed(failure, &pool, Source::Modrinth),
     };
     let found = given.value;
     let mut body = Vec::with_capacity(
@@ -299,7 +291,7 @@ pub async fn version_files(
         body.extend_from_slice(version);
     }
     body.push(b'}');
-    passthrough::respond(&Answer::json(body), given.cache)
+    reply::respond(&Answer::json(body), given.cache)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 {
   "name": "content-gateway",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -34,11 +34,12 @@
     "@infisical/cli": "^0.44.12",
     "husky": "^9.1.7",
     "lint-staged": "^17.6.0",
-    "prettier": "^3.9.10"
+    "prettier": "^3.9.10",
+    "yaml": "^2.9.1"
   },
   "lint-staged": {
     "*.{ts,js,mjs,cjs,json,md,yml,yaml}": "prettier --write",
-    "*.rs": "cargo fmt --",
+    "*.rs": "node scripts/rustfmt-staged.mjs",
     "packages/python-client/**/*.py": [
       "node scripts/uv.mjs run --directory packages/python-client ruff format",
       "node scripts/uv.mjs run --directory packages/python-client ruff check --fix"
