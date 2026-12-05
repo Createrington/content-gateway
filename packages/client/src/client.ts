@@ -64,14 +64,19 @@ export interface PassthroughOptions extends BudgetedOptions {
   query?: Query;
 }
 
-/** A request's method and body: a `GET` carries none, a body makes the request a `POST`. */
-export type CurseForgeMethod =
-  { method?: "GET"; body?: undefined } | { method?: "POST"; body?: unknown };
+/** A request's method and body: a `GET` carries none, a body other than `null` makes the request a `POST`. */
+export type PassthroughMethod =
+  { method?: "GET"; body?: null } | { method?: "POST"; body?: unknown };
 
-export type CurseForgeRequest = CurseForgeMethod & PassthroughOptions;
+/** What `curseforge()` and `modrinth()` take. */
+export type PassthroughRequest = PassthroughMethod & PassthroughOptions;
 
-/** A Modrinth call's options, as `CurseForgeRequest`: the calls draw from the pool's Modrinth budget. */
-export type ModrinthRequest = CurseForgeRequest;
+export type CurseForgeMethod = PassthroughMethod;
+
+export type CurseForgeRequest = PassthroughRequest;
+
+/** A Modrinth call's options: the calls draw from the pool's Modrinth budget. */
+export type ModrinthRequest = PassthroughRequest;
 
 type Method = "get" | "post";
 
@@ -188,12 +193,18 @@ export class ContentGatewayError extends Error {
   readonly pool: string | null;
   /** When the next call can go out, on a refused call: the body's `retryAfterMs`, else `Retry-After`. */
   readonly retryAfterMs: number | null;
+  /** The answer's body parsed as JSON, the text when it is not JSON, or `null` when there was none. */
+  readonly body: unknown;
+  /** The answer's headers. */
+  readonly headers: Headers;
 
   constructor(
     status: number,
     error: ApiError | null,
     fallback: string,
     retryAfterMs: number | null = null,
+    body: unknown = null,
+    headers: Headers = new Headers(),
   ) {
     super(error?.message ?? fallback);
     this.name = "ContentGatewayError";
@@ -201,6 +212,8 @@ export class ContentGatewayError extends Error {
     this.code = error?.code ?? null;
     this.pool = error?.pool ?? null;
     this.retryAfterMs = error?.retryAfterMs ?? retryAfterMs;
+    this.body = body;
+    this.headers = headers;
   }
 }
 
@@ -228,7 +241,8 @@ export class ContentGateway {
     this.token = options.token;
     this.pool = options.pool;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.fetch = options.fetch ?? globalThis.fetch;
+    const fetch = options.fetch ?? globalThis.fetch;
+    this.fetch = (input, init) => fetch(input, init);
   }
 
   /** `GET /v1/healthz`, which needs no token. */
@@ -248,15 +262,15 @@ export class ContentGateway {
   /** Sends `api.curseforge.com/v1/<path>` (such as `mods/search`) through the gateway; CurseForge's answer comes back whatever its status, and only the gateway's own answers throw `ContentGatewayError`. */
   async curseforge(
     path: string,
-    request: CurseForgeRequest = {},
-  ): Promise<CurseForgeAnswer> {
+    request: PassthroughRequest = {},
+  ): Promise<PassthroughAnswer> {
     return this.passthrough("curseforge", path, request);
   }
 
   /** Sends `api.modrinth.com/v2/<path>` (such as `project/sodium`) through the gateway; Modrinth's answer comes back whatever its status, and only the gateway's own answers throw `ContentGatewayError`. */
   async modrinth(
     path: string,
-    request: ModrinthRequest = {},
+    request: PassthroughRequest = {},
   ): Promise<PassthroughAnswer> {
     return this.passthrough("modrinth", path, request);
   }
@@ -264,7 +278,7 @@ export class ContentGateway {
   /** `GET /v1/modrinth/version_file/<sha1>`: the version Modrinth lists the file under, or a 404. */
   async modrinthVersionFile(
     sha1: string,
-    options: PassthroughOptions = {},
+    options: BudgetedOptions = {},
   ): Promise<PassthroughAnswer> {
     return this.passthrough(
       "modrinth",
@@ -276,7 +290,7 @@ export class ContentGateway {
   /** `POST /v1/modrinth/version_files`: the versions Modrinth lists these SHA-1s under, keyed by lowercase hash. */
   async modrinthVersionFiles(
     hashes: readonly string[],
-    options: PassthroughOptions = {},
+    options: BudgetedOptions = {},
   ): Promise<PassthroughAnswer> {
     const body: VersionFilesRequest = {
       hashes: [...hashes],
@@ -349,6 +363,9 @@ export class ContentGateway {
     options: JavaRuntimeOptions,
   ): Promise<JavaRuntime> {
     const { signal, ...runtime } = options;
+    if ((runtime.major === undefined) === (runtime.component === undefined)) {
+      throw new TypeError("pass either major or component");
+    }
     return this.call("get", "/v1/minecraft/java", {
       query: { platform, ...runtime },
       signal,
@@ -382,17 +399,21 @@ export class ContentGateway {
       isCacheStatus(cache)
         ? `the ${answered} is an upstream's, passed on by the gateway (X-Cache: ${cache})`
         : `the ${answered} is not the gateway's JSON`,
+      null,
+      body,
+      response.headers,
     );
   }
 
   private async passthrough(
     upstream: "curseforge" | "modrinth",
     path: string,
-    request: CurseForgeRequest,
+    request: PassthroughRequest,
   ): Promise<PassthroughAnswer> {
     const { method: asked, ...rest } = request;
-    const method = asked ?? (request.body === undefined ? "GET" : "POST");
-    if (method === "GET" && request.body !== undefined) {
+    const hasBody = request.body !== undefined && request.body !== null;
+    const method = asked ?? (hasBody ? "POST" : "GET");
+    if (method === "GET" && hasBody) {
       throw new TypeError(
         `a GET to ${path} cannot carry a body; leave method unset or make it POST`,
       );
@@ -413,6 +434,9 @@ export class ContentGateway {
           (cache === null
             ? "no X-Cache header"
             : `X-Cache ${JSON.stringify(cache)} is not one the gateway sends`),
+        null,
+        body,
+        response.headers,
       );
     }
     return {
@@ -434,11 +458,11 @@ export class ContentGateway {
     }
     if (options.fresh) headers.set("cache-control", "no-cache");
     let body: string | undefined;
-    if (options.body !== undefined) {
+    if (options.body !== undefined && options.body !== null) {
       headers.set("content-type", "application/json");
       body = JSON.stringify(options.body);
     }
-    const deadline = Date.now() + (options.waitUpToMs ?? 0);
+    const deadline = performance.now() + (options.waitUpToMs ?? 0);
     const caller = followSignal(options.signal);
 
     try {
@@ -462,7 +486,7 @@ export class ContentGateway {
         if (
           response.status === 503 &&
           wait !== null &&
-          Date.now() + wait <= deadline
+          performance.now() + wait <= deadline
         ) {
           await sleep(wait, caller.signal);
           continue;
@@ -473,6 +497,8 @@ export class ContentGateway {
           `the gateway answered ${response.status} to ${options.method} ${options.path}` +
             (typeof answer === "string" && answer !== "" ? `: ${answer}` : ""),
           wait,
+          answer,
+          response.headers,
         );
       }
     } finally {

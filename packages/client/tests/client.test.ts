@@ -10,6 +10,7 @@ import {
   type Health,
   type JavaRuntime,
   type KnownErrorCode,
+  type Loader,
   type LoaderVersions,
   type MinecraftVersionDetails,
   type MinecraftVersions,
@@ -308,6 +309,27 @@ describe("the version lists", () => {
     );
   });
 
+  it("encodes the loader in the path", async () => {
+    gateway.reply(json(200, loaderVersions));
+    await client().loaderVersions("neo forge/x" as Loader);
+    expect(gateway.seen[0]?.url).toBe(
+      "/v1/minecraft/loaders/neo%20forge%2Fx/versions",
+    );
+  });
+
+  it("refuses a Java runtime asked for by neither or both, before sending", async () => {
+    for (const options of [
+      {},
+      { major: 21, component: "java-runtime-delta" },
+    ]) {
+      const error = await failed(
+        client().javaRuntime("linux", options as never),
+      );
+      expect(error).toBeInstanceOf(TypeError);
+    }
+    expect(gateway.seen).toHaveLength(0);
+  });
+
   it("asks for a Java runtime by major or by component", async () => {
     gateway.reply(json(200, javaRuntime), json(200, javaRuntime));
     expect(await client().javaRuntime("linux", { major: 21 })).toEqual(
@@ -367,6 +389,21 @@ describe("resolve", () => {
     expect(error.message).toBe(
       "the 500 answer to POST /v1/resolve is an upstream's, passed on by the gateway (X-Cache: miss)",
     );
+    expect(error.body).toEqual({
+      code: "NOT_FOUND",
+      message: "CurseForge says no",
+    });
+    expect(error.headers.get("x-cache")).toBe("miss");
+  });
+
+  it("sleeps out a refusal that fits in waitUpToMs", async () => {
+    gateway.reply(
+      json(503, { ...budgetSpent, retryAfterMs: 20 }),
+      json(200, resolved),
+    );
+    const answer = await client().resolve([1], { waitUpToMs: 1_000 });
+    expect(answer).toEqual(resolved);
+    expect(gateway.seen).toHaveLength(2);
   });
 
   it("gives resolve longer than the gateway's three sources in a row", async () => {
@@ -464,6 +501,34 @@ describe("the CurseForge passthrough", () => {
     expect(answer.ok).toBe(false);
     expect(answer.body).toBeNull();
     expect(answer.cache).toBe("hit");
+  });
+
+  it("treats a null body as none", async () => {
+    gateway.reply(
+      json(200, { data: [] }, "miss"),
+      json(200, { data: [] }, "miss"),
+      json(200, { data: [] }, "miss"),
+    );
+    await client().curseforge("mods/1", { body: null });
+    await client().curseforge("mods/1", { method: "GET", body: null });
+    await client().curseforge("mods", { method: "POST", body: null });
+    expect(gateway.seen.map(({ method, body }) => [method, body])).toEqual([
+      ["GET", ""],
+      ["GET", ""],
+      ["POST", ""],
+    ]);
+    expect(gateway.seen[2]?.headers["content-type"]).toBeUndefined();
+  });
+
+  it("answers an upstream's 503 instead of sleeping on its Retry-After", async () => {
+    gateway.reply({
+      status: 503,
+      headers: { "x-cache": "miss", "retry-after": "1" },
+      body: "",
+    });
+    const answer = await client().curseforge("mods/1", { waitUpToMs: 5_000 });
+    expect(answer.status).toBe(503);
+    expect(gateway.seen).toHaveLength(1);
   });
 
   it("keeps a body that is not JSON as text", async () => {
@@ -583,6 +648,34 @@ describe("refusals", () => {
     expect(gateway.seen).toHaveLength(1);
   });
 
+  it("never asks again after a request too large", async () => {
+    gateway.reply({
+      ...json(
+        413,
+        apiError(
+          "REQUEST_TOO_LARGE",
+          "the request needs more calls than a minute allows",
+        ),
+      ),
+      headers: { "content-type": "application/json", "retry-after": "1" },
+    });
+    const error = await gatewayError(
+      client().curseforge("mods", {
+        body: { modIds: [1] },
+        waitUpToMs: 5_000,
+      }),
+    );
+    expect(error.code).toBe("REQUEST_TOO_LARGE");
+    expect(gateway.seen).toHaveLength(1);
+  });
+
+  it("gives the refusal's body and headers with the error", async () => {
+    gateway.reply(json(503, budgetSpent));
+    const error = await gatewayError(client().curseforge("mods/1"));
+    expect(error.body).toEqual(budgetSpent);
+    expect(error.headers.get("content-type")).toBe("application/json");
+  });
+
   it("takes Retry-After in seconds when the body says nothing", async () => {
     gateway.reply(
       { status: 503, headers: { "retry-after": "1" }, body: "" },
@@ -613,6 +706,19 @@ describe("the connection", () => {
     });
     await gatewayClient.health();
     expect(sent).toEqual([`GET ${gateway.baseUrl}/v1/healthz`]);
+  });
+
+  it("calls the fetch it was given as a plain function, as a browser's needs", async () => {
+    gateway.reply(json(200, health));
+    const gatewayClient = client({
+      fetch: function (this: unknown, input, init) {
+        if (this !== undefined && this !== globalThis) {
+          throw new TypeError("Illegal invocation");
+        }
+        return globalThis.fetch(input, init);
+      },
+    });
+    expect(await gatewayClient.health()).toEqual(health);
   });
 
   it("throws fetch's own error when nothing listens at the base URL", async () => {
