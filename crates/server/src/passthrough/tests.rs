@@ -72,6 +72,21 @@ async fn a_fresh_answer_comes_from_the_cache_and_counts_as_a_hit() {
 }
 
 #[tokio::test]
+async fn a_head_is_answered_like_a_get_from_the_cache() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let gateway = gateway(&mock);
+    get(&gateway.router, "/v1/curseforge/mods/1").await;
+
+    let head = send(&gateway.router, Request::head("/v1/curseforge/mods/1"), "").await;
+    assert_eq!(
+        (head.status, head.header("x-cache")),
+        (StatusCode::OK, Some("hit"))
+    );
+    assert_eq!(mock.calls(), 1);
+    assert_eq!(mock.seen()[0].method, "GET");
+}
+
+#[tokio::test]
 async fn the_order_of_query_parameters_does_not_matter_to_the_cache() {
     let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
@@ -347,6 +362,65 @@ async fn a_stale_answer_is_served_when_the_budget_refuses() {
     let snapshot = gateway.state.curseforge_budget.snapshot().await;
     let counts = &snapshot.days[0].pools[0].counts;
     assert_eq!((counts.calls, counts.hits), (2, 1));
+}
+
+#[tokio::test]
+async fn a_4xx_on_refresh_is_passed_on_instead_of_the_old_answer() {
+    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+        0 => reply(200, r#"{"data":"old"}"#),
+        _ => reply(403, r#"{"error":"forbidden"}"#),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    get(&gateway.router, "/v1/curseforge/mods/1").await;
+    gateway.clock.advance(2 * HOUR_MS);
+
+    let refreshed = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    assert_eq!(
+        (refreshed.status, refreshed.header("x-cache")),
+        (StatusCode::FORBIDDEN, Some("miss"))
+    );
+    assert_eq!(refreshed.body, r#"{"error":"forbidden"}"#);
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_404_on_a_route_without_a_not_found_time_asks_again() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(404, "")).await;
+    let gateway = gateway(&mock);
+    for _ in 0..2 {
+        let got = get(&gateway.router, "/v1/curseforge/mods/1/files").await;
+        assert_eq!(
+            (got.status, got.header("x-cache")),
+            (StatusCode::NOT_FOUND, Some("miss"))
+        );
+    }
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_redis_that_is_down_leaves_the_cache_and_the_budget_to_memory() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let gateway = gateway_with(
+        &mock,
+        GatewayWith {
+            redis: Some(unreachable_redis()),
+            ..GatewayWith::default()
+        },
+    );
+    for cache in ["miss", "hit"] {
+        let got = get(&gateway.router, "/v1/curseforge/mods/1").await;
+        assert_eq!(
+            (got.status, got.header("x-cache")),
+            (StatusCode::OK, Some(cache))
+        );
+        assert_eq!(got.body, r#"{"data":{"id":1}}"#);
+    }
+    assert_eq!(mock.calls(), 1);
+    let snapshot = gateway.state.curseforge_budget.snapshot().await;
+    assert_eq!(snapshot.used, 1);
+    let counts = &snapshot.days[0].pools[0].counts;
+    assert_eq!((counts.calls, counts.hits), (1, 1));
 }
 
 #[tokio::test]

@@ -1,9 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    hash::Hash,
-    sync::Arc,
-};
+use std::{collections::HashMap, future::Future, hash::Hash, sync::Arc};
 
 use axum::{
     body::Bytes,
@@ -19,7 +14,6 @@ use crate::{
     cache::{
         Answer, AnswerCache, CacheStatus, Entry, Finisher, LoadFailure, Outcome, Waiting, load_key,
     },
-    passthrough,
     upstream::{Source, UpstreamFailure},
 };
 
@@ -463,24 +457,6 @@ async fn fetch<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, won: Vec<Wo
     }
 }
 
-/// The items in their first order, each once, or `None` when more than `most` different ones are listed.
-pub fn distinct<T: Eq + Hash + Clone>(
-    items: impl IntoIterator<Item = T>,
-    most: usize,
-) -> Option<Vec<T>> {
-    let mut seen = HashSet::new();
-    let mut kept = Vec::new();
-    for item in items {
-        if seen.insert(item.clone()) {
-            if kept.len() == most {
-                return None;
-            }
-            kept.push(item);
-        }
-    }
-    Some(kept)
-}
-
 /// Runs `load` detached, so a load others joined finishes whoever stops waiting, and logs it once when it dies.
 pub fn spawn_load(load: impl Future<Output = ()> + Send + 'static, key: String, keys: usize) {
     let running = tokio::spawn(load);
@@ -493,16 +469,16 @@ pub fn spawn_load(load: impl Future<Output = ()> + Send + 'static, key: String, 
 
 async fn fetch_chunk<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, chunk: Vec<Won<R::Id>>) {
     let ids: Vec<R::Id> = chunk.iter().map(|load| load.id.clone()).collect();
-    let sent = passthrough::send_recorded(
-        &state,
-        R::SOURCE,
-        &pool,
-        Method::POST,
-        route.path(),
-        None,
-        route.body(&ids),
-    )
-    .await;
+    let sent = state
+        .send_recorded(
+            R::SOURCE,
+            &pool,
+            Method::POST,
+            route.path(),
+            None,
+            route.body(&ids),
+        )
+        .await;
     let now = state.clock.now_ms();
     let mut found: Result<HashMap<R::Id, Entry>, LoadFailure> = match sent {
         Ok(answer) if answer.status == StatusCode::OK => match route.split(&answer, now) {
@@ -546,14 +522,6 @@ mod tests {
 
     use super::*;
     use crate::{batch::Batch, test_support::*};
-
-    #[test]
-    fn distinct_keeps_the_first_order_and_refuses_more_than_the_most() {
-        assert_eq!(distinct([3, 1, 3, 2, 1], 3), Some(vec![3, 1, 2]));
-        assert_eq!(distinct([3, 1, 3, 2, 1, 2, 3], 3), Some(vec![3, 1, 2]));
-        assert_eq!(distinct([3, 1, 3, 2, 4], 3), None);
-        assert_eq!(distinct(Vec::<u64>::new(), 3), Some(vec![]));
-    }
 
     fn mod_rows(_: usize, seen: &Seen) -> Reply {
         if seen.method == "GET" {

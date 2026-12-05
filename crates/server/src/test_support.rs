@@ -32,6 +32,7 @@ pub(crate) const KEY: &str = "test-curseforge-key";
 pub(crate) const USER_AGENT: &str = "test-gateway/0 (https://example.com)";
 pub(crate) const TEST_REDIS_ENV: &str = "CONTENT_GATEWAY_TEST_REDIS_URL";
 const UNREACHABLE: &str = "http://127.0.0.1:9";
+const UNREACHABLE_REDIS: &str = "redis://127.0.0.1:1";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Seen {
@@ -328,6 +329,15 @@ pub(crate) async fn post_json(router: &Router, uri: &str, body: &str) -> Got {
         body,
     )
     .await
+}
+
+/// A Redis store whose address refuses every connection.
+pub(crate) fn unreachable_redis_on(clock: Arc<dyn Clock>) -> Arc<RedisStore> {
+    Arc::new(RedisStore::open(UNREACHABLE_REDIS, "content-gateway-test", clock).unwrap())
+}
+
+pub(crate) fn unreachable_redis() -> Arc<RedisStore> {
+    unreachable_redis_on(Arc::new(SystemClock))
 }
 
 pub(crate) struct TestRedis {
