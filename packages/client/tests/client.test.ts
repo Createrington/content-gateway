@@ -676,6 +676,25 @@ describe("refusals", () => {
     expect(error.headers.get("content-type")).toBe("application/json");
   });
 
+  it("reads retryAfterMs only as a number, rounded up", async () => {
+    for (const [given, expected] of [
+      [1500.4, 1501],
+      [true, 7_000],
+      ["4000", 7_000],
+    ] as const) {
+      gateway.reply({
+        ...json(503, {
+          code: "BUDGET_SPENT",
+          message: "spent",
+          retryAfterMs: given,
+        }),
+        headers: { "content-type": "application/json", "retry-after": "7" },
+      });
+      const error = await gatewayError(client().curseforge("mods/1"));
+      expect(error.retryAfterMs).toBe(expected);
+    }
+  });
+
   it("takes Retry-After in seconds when the body says nothing", async () => {
     gateway.reply(
       { status: 503, headers: { "retry-after": "1" }, body: "" },
