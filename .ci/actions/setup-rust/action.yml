@@ -2,8 +2,8 @@ name: Setup Rust
 description: Install the toolchain pinned in rust-toolchain.toml and use the runner's persistent caches, or restore the cargo caches
 
 inputs:
-  cache-target:
-    description: Also cache the target directory. Turn off for jobs that do not compile.
+  compiles:
+    description: Whether the job compiles. A job that does not only restores the registry cache and skips the target cache, so the job that compiles is the one that saves.
     default: "true"
 
 runs:
@@ -37,12 +37,15 @@ runs:
     - name: Install pinned toolchain
       shell: bash
       run: |
-        rustup toolchain install
+        rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+        mkdir -p "$rustup_home"
+        # Jobs on one runner share RUSTUP_HOME, and rustup takes no lock of its own.
+        flock "$rustup_home/.toolchain-install.lock" rustup toolchain install
         rustc --version
         cargo --version
 
     - name: Cache cargo registry
-      if: env.CI_PERSISTENT_RUST != '1'
+      if: env.CI_PERSISTENT_RUST != '1' && inputs.compiles == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -53,8 +56,20 @@ runs:
         restore-keys: |
           ${{ runner.os }}-cargo-registry-
 
+    - name: Restore cargo registry
+      if: env.CI_PERSISTENT_RUST != '1' && inputs.compiles != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-registry-
+
     - name: Cache target directory
-      if: env.CI_PERSISTENT_RUST != '1' && inputs.cache-target == 'true'
+      if: env.CI_PERSISTENT_RUST != '1' && inputs.compiles == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: target
