@@ -318,7 +318,7 @@ impl Budget {
         self.write_days_soon();
         let mut held_until_ms = started?;
         if let Some(redis) = &self.redis
-            && let Some(stored) = self.hold_in_redis(redis, held_until_ms, now).await
+            && let Some(stored) = redis.keep_hold(held_until_ms, now).await
         {
             held_until_ms = self.lock(now).keep_later_hold(stored);
         }

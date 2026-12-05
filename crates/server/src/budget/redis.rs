@@ -159,23 +159,6 @@ impl Budget {
         Some((verdict, held_until_ms))
     }
 
-    /// Keeps the later of `held_until_ms` and the hold Redis has, and answers that one.
-    pub(super) async fn hold_in_redis(
-        &self,
-        redis: &Shared,
-        held_until_ms: u64,
-        now: u64,
-    ) -> Option<u64> {
-        let mut invocation = redis.hold.key(redis.hold_key());
-        invocation.arg(held_until_ms).arg(now);
-        redis
-            .store
-            .run(|mut connection| async move {
-                invocation.invoke_async::<u64>(&mut connection).await
-            })
-            .await
-    }
-
     pub(super) async fn read_redis(
         &self,
         redis: &Shared,
@@ -258,6 +241,17 @@ impl Shared {
 
     fn hold_key(&self) -> String {
         self.store.key(&keys::budget_hold(self.upstream))
+    }
+
+    /// Keeps the later of `held_until_ms` and the hold Redis has, and answers that one.
+    pub(super) async fn keep_hold(&self, held_until_ms: u64, now: u64) -> Option<u64> {
+        let mut invocation = self.hold.key(self.hold_key());
+        invocation.arg(held_until_ms).arg(now);
+        self.store
+            .run(|mut connection| async move {
+                invocation.invoke_async::<u64>(&mut connection).await
+            })
+            .await
     }
 
     fn day_key(&self, date: &str) -> String {
