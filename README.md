@@ -78,7 +78,7 @@ docker compose up -d
 curl http://127.0.0.1:5005/v1/healthz
 ```
 
-[`compose.yaml`](compose.yaml) runs the newest release image next to a Redis of its own (`maxmemory 1gb`, `volatile-lru`, its data in a volume, no port published). Over the values in `.env` it sets `CONTENT_GATEWAY_HOST=0.0.0.0` and `CONTENT_GATEWAY_PORT=5005` inside the container and `REDIS_URL` to that Redis, and it publishes the port on `127.0.0.1` only. To pin a release, replace `latest` in the file with its version; `docker compose up -d --build` builds this checkout instead. When stopped, the gateway lets open requests finish for up to 45 s and then writes the daily counts, so the file gives it 60 s before Docker kills it (Docker's default is 10 s). Give any other runner a stop timeout above 45 s as well, for example `docker stop -t 60`.
+[`compose.yaml`](compose.yaml) runs the newest release image next to a Redis of its own (`maxmemory 1gb`, `volatile-lru`, its data in a volume, no port published). Over the values in `.env` it sets `CONTENT_GATEWAY_HOST=0.0.0.0` and `CONTENT_GATEWAY_PORT=5005` inside the container and `REDIS_URL` to that Redis, and it publishes the port on `127.0.0.1` only. `docker compose up -d` does not look for a newer `latest` once it has one: to move to the newest release, run `docker compose pull && docker compose up -d`, and to pin a release, replace `latest` in the file with its version. To run a build of this checkout instead, add [`compose.build.yaml`](compose.build.yaml): `docker compose -f compose.yaml -f compose.build.yaml up -d --build` builds it as `content-gateway:local`, so it never replaces the release image under `latest`. When stopped, the gateway lets open requests finish for up to 45 s and then writes the daily counts, so the file gives it 60 s before Docker kills it (Docker's default is 10 s). Give any other runner a stop timeout above 45 s as well, for example `docker stop -t 60`.
 
 Without compose, build and run the image yourself:
 
@@ -95,13 +95,13 @@ Every release publishes this image as `ghcr.io/matejhozlar/createrington-content
 
 ### As a host process
 
-The binary has no runtime dependencies, so it can run straight from a directory under systemd. `docker build --target binary --output type=local,dest=build .` writes the static binary to `build/content-gateway` without making an image (a native `cargo build --release` does the same on a machine with the toolchain). A unit for a directory that holds the binary and a `.env` with the variables above, `/opt/content-gateway` here as an example:
+The binary has no runtime dependencies, so it can run straight from a directory under systemd. `docker build --target binary --output type=local,dest=build .` writes the static binary to `build/content-gateway` without making an image. With the toolchain, `cargo build --release --target x86_64-unknown-linux-musl` gives a static binary too, after `rustup target add x86_64-unknown-linux-musl` and with a musl C compiler for the TLS crates (`musl-tools` on Debian and Ubuntu). A plain `cargo build --release` on a glibc host gives a binary linked dynamically against glibc. A unit for a directory that holds the binary and a `.env` with the variables above, `/srv/content-gateway` here as an example:
 
 ```ini
 [Service]
-WorkingDirectory=/opt/content-gateway
-ExecStart=/opt/content-gateway/content-gateway
-EnvironmentFile=/opt/content-gateway/.env
+WorkingDirectory=/srv/content-gateway
+ExecStart=/srv/content-gateway/content-gateway
+EnvironmentFile=/srv/content-gateway/.env
 Restart=always
 RestartSec=5
 User=content-gateway
@@ -148,9 +148,9 @@ These answers are kept and given again while they are fresh, marked `X-Cache: hi
 
 Every other route, and every other `POST`, goes to CurseForge each time. Other statuses are never kept. `Cache-Control: no-cache` asks CurseForge again and keeps the new answer. A kept answer stays for 24 h after its fresh time and is given, marked `X-Cache: stale`, when the budget refuses the call, CurseForge holds the key off, answers 5xx or does not answer. A 404 is dropped when its fresh time ends, so a batch with an id that was not found needs that id asked again before it can be answered. A stale answer counts as a hit only when no call was made for it: one given after a call that failed is counted as that call.
 
-Without a kept answer, a 429 from CurseForge answers `503 UPSTREAM_HOLD` like any held call, a CurseForge that does not answer within 10 s `504 UPSTREAM_TIMEOUT`, and one that cannot be reached `502 UPSTREAM_UNREACHABLE`.
+Without a kept answer, a 429 from CurseForge answers `503 UPSTREAM_HOLD` like any held call, a CurseForge that does not answer within 10 s `504 UPSTREAM_TIMEOUT`, one that cannot be reached `502 UPSTREAM_UNREACHABLE`, and an answer over 32 MiB `502 UPSTREAM_TOO_LARGE`.
 
-Errors answer `{ "code", "message" }`. A call the budget refuses answers `503` with `Retry-After`, plus `pool` and `retryAfterMs` in the body; `code` is `BUDGET_SPENT` when the minute's ceiling or the pool's share of it is reached and `UPSTREAM_HOLD` while CurseForge's 429 hold lasts. A request that needs more calls than a whole minute allows its pool answers `413 REQUEST_TOO_LARGE` without `Retry-After`, since waiting would not help. A path no route serves answers `404 UNKNOWN_ROUTE`. A request the gateway itself failed to finish, such as one whose load task died, answers `500 INTERNAL` and leaves the cause in the gateway's log; a kept answer still stands in for it.
+Errors answer `{ "code", "message" }`. A request without a consumer's token in `Authorization: Bearer <token>` answers `401 UNAUTHORIZED`. A token with several pools that sends no `X-Budget-Pool` answers `400 POOL_REQUIRED`, and one that names a pool it does not have `400 UNKNOWN_POOL` (with that `pool` in the body). A `days` on `/v1/budget` that is not a whole number from 1 up answers `400 INVALID_DAYS`. A call the budget refuses answers `503` with `Retry-After`, plus `pool` and `retryAfterMs` in the body; `code` is `BUDGET_SPENT` when the minute's ceiling or the pool's share of it is reached and `UPSTREAM_HOLD` while CurseForge's 429 hold lasts. A request that needs more calls than a whole minute allows its pool answers `413 REQUEST_TOO_LARGE` without `Retry-After`, since waiting would not help. A path no route serves answers `404 UNKNOWN_ROUTE`. A request the gateway itself failed to finish, such as one whose load task died, answers `500 INTERNAL` and leaves the cause in the gateway's log; a kept answer still stands in for it.
 
 ### Modrinth
 
@@ -206,18 +206,18 @@ pnpm dev                        # the same with the env injected from Infisical,
 pnpm openapi                    # rewrite openapi.json and the clients' generated types after a route or type changed
 pnpm test                       # the TypeScript client's tests; pnpm typecheck and pnpm build likewise
 pnpm format:check
+pnpm check:repo                 # versions agree, no em dashes, every variable documented, package licences
+pnpm test:scripts               # the tests of the repository scripts under scripts/
 pnpm audit --audit-level=high
 ```
 
-`cargo test` skips the tests that need Redis and lists them as ignored. To run them as well, point `CONTENT_GATEWAY_TEST_REDIS_URL` at a Redis (each test keeps its keys under a prefix of its own and deletes them when it passes, so use a Redis you can empty) and run `cargo test --workspace --locked -- --include-ignored`, as CI does.
+`cargo test` skips the tests that need Redis and lists them as ignored. To run them as well, point `CONTENT_GATEWAY_TEST_REDIS_URL` at a Redis you can empty and run `cargo test --workspace --locked -- --include-ignored`, as CI does, for example with `docker run --rm -p 127.0.0.1:6390:6379 redis` and `CONTENT_GATEWAY_TEST_REDIS_URL=redis://127.0.0.1:6390/0`. Each test keeps its keys under a prefix of its own and deletes them when it passes. The budget's tests run on memory always, and on Redis too when the variable is set.
 
 The Python client's checks (ruff, mypy, pytest and its generate check) run with uv in `packages/python-client`, see [its README](packages/python-client/README.md).
 
 `openapi.json`, `packages/client/src/generated/openapi.ts` and `packages/python-client/src/content_gateway/generated.py` are generated and checked in: `cargo test` fails when the document no longer matches the server, and each client's generate check fails when its types no longer match the document. `pnpm openapi` rewrites all three; the Python step needs [uv](https://docs.astral.sh/uv/), which also runs the Python client's own checks (see its README).
 
 Every pull request runs these checks in CI. The same jobs exist as a Gitea Actions workflow (`.gitea/workflows/ci.yml`) and as a GitHub Actions workflow (`.github/workflows/ci.yml`), sharing the composite actions under `.ci/actions`, so the checks are the same wherever the repository is hosted.
-
-The budget's tests also run against a real Redis when `CONTENT_GATEWAY_TEST_REDIS_URL` names one, for example `docker run --rm -p 127.0.0.1:6390:6379 redis` and `CONTENT_GATEWAY_TEST_REDIS_URL=redis://127.0.0.1:6390/0 cargo test`. Each test uses its own key prefix and deletes its keys; CI runs them against a throwaway Redis.
 
 ### Running your own copy of the workflows
 
