@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast, overload
+from typing import Any, Literal, NotRequired, Self, TypeAlias, TypedDict, cast, overload
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 
 from .generated import (
-    ApiError,
     BudgetSnapshot,
-    ErrorCode,
     Health,
     JavaRuntime,
     Loader,
@@ -26,6 +25,23 @@ from .generated import (
     VersionFilesRequest,
     VersionFilter,
 )
+from .generated import ErrorCode as _GeneratedErrorCode
+
+KnownErrorCode: TypeAlias = _GeneratedErrorCode
+"""The error codes this version of the client knows."""
+
+ErrorCode: TypeAlias = KnownErrorCode | str
+"""What went wrong: one of the codes this version of the client knows (`KnownErrorCode`), or a code a newer gateway added inside `/v1`."""
+
+
+class ApiError(TypedDict):
+    """The JSON body of every error the gateway answers itself."""
+
+    code: ErrorCode
+    message: str
+    pool: NotRequired[str]
+    retryAfterMs: NotRequired[int]
+
 
 DEFAULT_TIMEOUT = 15.0
 """How long each phase of a request to the gateway may take (connecting, a read, a write), in seconds, above the 12 s its version routes wait at most and the 10 s it gives an upstream."""
@@ -39,8 +55,10 @@ MODRINTH_CDN_HOST = "cdn.modrinth.com"
 CacheStatus = Literal["hit", "miss", "stale"]
 """How the gateway answered a passthrough call, from `X-Cache`."""
 
-Query = Mapping[str, str | int | float | bool | None]
-"""Query parameters; `None` values are left out and booleans become `true` or `false`."""
+QueryValue = str | int | float | bool | None
+
+Query = Mapping[str, QueryValue] | Sequence[tuple[str, QueryValue]]
+"""Query parameters, as a mapping or as pairs, which may repeat a name; `None` values are left out and booleans become `true` or `false`."""
 
 Method = Literal["GET", "POST"]
 
@@ -70,6 +88,10 @@ class ContentGatewayError(Exception):
     pool: str | None
     retry_after_ms: int | None
     message: str
+    body: Any
+    """The answer's body parsed as JSON, the text when it is not JSON, or `None` when there was none."""
+    headers: httpx.Headers
+    """The answer's headers."""
 
     def __init__(
         self,
@@ -77,14 +99,18 @@ class ContentGatewayError(Exception):
         error: ApiError | None,
         fallback: str,
         retry_after_ms: int | None = None,
+        body: Any = None,
+        headers: httpx.Headers | None = None,
     ) -> None:
-        super().__init__(status, error, fallback, retry_after_ms)
+        super().__init__(status, error, fallback, retry_after_ms, body, headers)
         self.message = error["message"] if error is not None else fallback
         self.status = status
         self.code = error["code"] if error is not None else None
         self.pool = error.get("pool") if error is not None else None
         from_body = error.get("retryAfterMs") if error is not None else None
         self.retry_after_ms = from_body if from_body is not None else retry_after_ms
+        self.body = body
+        self.headers = headers if headers is not None else httpx.Headers()
 
     @property
     def retry_after(self) -> float | None:
@@ -146,7 +172,12 @@ class _Gateway:
         if isinstance(body, str) and body != "":
             fallback += f": {body}"
         raise ContentGatewayError(
-            response.status_code, error, fallback, None if wait is None else round(wait * 1000)
+            response.status_code,
+            error,
+            fallback,
+            None if wait is None else round(wait * 1000),
+            body,
+            response.headers,
         )
 
     @staticmethod
@@ -161,6 +192,9 @@ class _Gateway:
             f"the {answered} is an upstream's, passed on by the gateway (X-Cache: {cache})"
             if cache in _CACHE_STATUSES
             else f"the {answered} is not the gateway's JSON",
+            None,
+            body,
+            response.headers,
         )
 
     @staticmethod
@@ -178,6 +212,9 @@ class _Gateway:
                     if cache is None
                     else f"X-Cache {json.dumps(cache)} is not one the gateway sends"
                 ),
+                None,
+                body,
+                response.headers,
             )
         return PassthroughAnswer(
             status=response.status_code,
@@ -287,13 +324,15 @@ class _Gateway:
     @staticmethod
     def _loader_versions_request(loader: Loader, minecraft: str | None) -> _Request:
         return _Request(
-            "GET", f"/v1/minecraft/loaders/{loader}/versions", query={"minecraft": minecraft}
+            "GET",
+            f"/v1/minecraft/loaders/{quote(loader, safe='')}/versions",
+            query={"minecraft": minecraft},
         )
 
     @staticmethod
     def _java_runtime_request(platform: str, major: int | None, component: str | None) -> _Request:
         if (major is None) == (component is None):
-            raise ValueError("pass either major or component")
+            raise TypeError("pass either major or component")
         return _Request(
             "GET",
             "/v1/minecraft/java",
@@ -314,7 +353,7 @@ class ContentGateway(_Gateway):
         client: httpx.Client | None = None,
     ) -> None:
         super().__init__(base_url, token, pool, timeout)
-        self._client = client if client is not None else httpx.Client()
+        self._client = client if client is not None else httpx.Client(trust_env=False)
         self._owns_client = client is None
 
     def close(self) -> None:
@@ -322,7 +361,7 @@ class ContentGateway(_Gateway):
         if self._owns_client:
             self._client.close()
 
-    def __enter__(self) -> ContentGateway:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -492,7 +531,7 @@ class AsyncContentGateway(_Gateway):
         client: httpx.AsyncClient | None = None,
     ) -> None:
         super().__init__(base_url, token, pool, timeout)
-        self._client = client if client is not None else httpx.AsyncClient()
+        self._client = client if client is not None else httpx.AsyncClient(trust_env=False)
         self._owns_client = client is None
 
     async def aclose(self) -> None:
@@ -500,7 +539,7 @@ class AsyncContentGateway(_Gateway):
         if self._owns_client:
             await self._client.aclose()
 
-    async def __aenter__(self) -> AsyncContentGateway:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -691,7 +730,8 @@ def modrinth_file_url(version: Mapping[str, Any], sha1: str) -> str | None:
 def _query_string(query: Query | None) -> str:
     if query is None:
         return ""
-    pairs = [(name, _query_value(value)) for name, value in query.items() if value is not None]
+    items = query.items() if isinstance(query, Mapping) else query
+    pairs = [(name, _query_value(value)) for name, value in items if value is not None]
     return f"?{urlencode(pairs)}" if pairs else ""
 
 
@@ -716,16 +756,22 @@ def _read_body(response: httpx.Response) -> Any:
 def _as_api_error(body: Any) -> ApiError | None:
     if not isinstance(body, dict):
         return None
-    if not isinstance(body.get("code"), str) or not isinstance(body.get("message"), str):
+    code, message = body.get("code"), body.get("message")
+    if not isinstance(code, str) or not isinstance(message, str):
         return None
-    return cast(ApiError, body)
+    error: ApiError = {"code": code, "message": message}
+    pool = body.get("pool")
+    if isinstance(pool, str):
+        error["pool"] = pool
+    ms = body.get("retryAfterMs")
+    if isinstance(ms, int | float) and not isinstance(ms, bool) and math.isfinite(ms):
+        error["retryAfterMs"] = math.ceil(ms)
+    return error
 
 
 def _retry_after(response: httpx.Response, error: ApiError | None) -> float | None:
-    if error is not None:
-        ms = error.get("retryAfterMs")
-        if isinstance(ms, int):
-            return ms / 1000
+    if error is not None and "retryAfterMs" in error:
+        return error["retryAfterMs"] / 1000
     header = response.headers.get("retry-after", "").strip()
     if _SECONDS.match(header):
         return float(header)

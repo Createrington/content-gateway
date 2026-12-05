@@ -17,6 +17,7 @@ from content_gateway import (
     AsyncContentGateway,
     ContentGateway,
     ContentGatewayError,
+    Loader,
     modrinth_file_url,
 )
 
@@ -349,6 +350,37 @@ def test_resolve_raises_the_curseforge_failure_it_passes_on(
     assert str(raised.value) == (
         "the 500 answer to POST /v1/resolve is an upstream's, passed on by the gateway (X-Cache: miss)"
     )
+    assert raised.value.body == {"code": "NOT_FOUND", "message": "CurseForge says no"}
+    assert raised.value.headers["x-cache"] == "miss"
+
+
+def test_an_error_code_this_client_does_not_know_is_kept(
+    fake: FakeGateway, gateway: ContentGateway
+) -> None:
+    fake.reply(400, {"code": "SOMETHING_NEW", "message": "new"})
+    with pytest.raises(ContentGatewayError) as raised:
+        gateway.curseforge("mods/1")
+    assert raised.value.code == "SOMETHING_NEW"
+    assert raised.value.body == {"code": "SOMETHING_NEW", "message": "new"}
+    assert raised.value.headers["content-type"] == "application/json"
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [(1500.4, 1501), (True, 7000), ("4000", 7000)],
+)
+def test_retry_after_ms_is_read_only_as_a_number(
+    fake: FakeGateway, gateway: ContentGateway, given: Any, expected: int
+) -> None:
+    fake.reply(
+        503,
+        {"code": "BUDGET_SPENT", "message": "spent", "pool": 5, "retryAfterMs": given},
+        headers={"retry-after": "7"},
+    )
+    with pytest.raises(ContentGatewayError) as raised:
+        gateway.curseforge("mods/1")
+    assert raised.value.retry_after_ms == expected
+    assert raised.value.pool is None
 
 
 def test_retry_after_fills_the_error_when_the_body_says_nothing(
@@ -395,15 +427,77 @@ def test_wait_up_to_raises_a_refusal_that_does_not_fit(
     assert len(fake.requests) == 1
 
 
+def test_an_upstreams_503_comes_back_without_a_wait(
+    fake: FakeGateway, gateway: ContentGateway, no_sleep: list[float]
+) -> None:
+    fake.reply(503, headers={"x-cache": "miss", "retry-after": "1"})
+    answer = gateway.curseforge("mods/1", wait_up_to=10)
+    assert answer.status == 503
+    assert no_sleep == []
+    assert len(fake.requests) == 1
+
+
+def test_a_request_too_large_is_never_waited_out(
+    fake: FakeGateway, gateway: ContentGateway, no_sleep: list[float]
+) -> None:
+    fake.reply(
+        413,
+        {"code": "REQUEST_TOO_LARGE", "message": "too many calls"},
+        headers={"retry-after": "1"},
+    )
+    with pytest.raises(ContentGatewayError) as raised:
+        gateway.curseforge("mods", body={"modIds": [1]}, wait_up_to=10)
+    assert raised.value.code == "REQUEST_TOO_LARGE"
+    assert no_sleep == []
+    assert len(fake.requests) == 1
+
+
+def test_the_modrinth_passthrough(fake: FakeGateway, gateway: ContentGateway) -> None:
+    fake.reply(200, {"hits": []}, headers={"x-cache": "hit"})
+    answer = gateway.modrinth("/search", query={"query": "sodium mod", "limit": 20}, pool="jobs")
+    assert answer.cache == "hit"
+    assert fake.last.method == "GET"
+    assert str(fake.last.url) == f"{BASE_URL}/v1/modrinth/search?query=sodium+mod&limit=20"
+    assert fake.last.headers["x-budget-pool"] == "jobs"
+
+
+def test_a_query_given_as_pairs_may_repeat_a_name(
+    fake: FakeGateway, gateway: ContentGateway
+) -> None:
+    fake.reply(200, {"data": []}, headers={"x-cache": "miss"})
+    gateway.curseforge("mods/search", query=[("categoryId", 1), ("categoryId", 2), ("x", None)])
+    assert str(fake.last.url) == (f"{BASE_URL}/v1/curseforge/mods/search?categoryId=1&categoryId=2")
+
+
 def test_modrinth_lookups(fake: FakeGateway, gateway: ContentGateway) -> None:
     fake.reply(200, {"id": "v"}, headers={"x-cache": "hit"})
-    gateway.modrinth_version_file("ABC/DEF")
-    assert str(fake.last.url) == f"{BASE_URL}/v1/modrinth/version_file/ABC%2FDEF"
+    gateway.modrinth_version_file("a b")
+    assert str(fake.last.url) == f"{BASE_URL}/v1/modrinth/version_file/a%20b"
     assert fake.last.method == "GET"
     fake.reply(200, {}, headers={"x-cache": "miss"})
     gateway.modrinth_version_files(["a", "b"])
     assert str(fake.last.url) == f"{BASE_URL}/v1/modrinth/version_files"
     assert json.loads(fake.last.content) == {"hashes": ["a", "b"], "algorithm": "sha1"}
+
+
+def test_a_file_modrinth_does_not_know_is_a_404(fake: FakeGateway, gateway: ContentGateway) -> None:
+    fake.reply(404, headers={"x-cache": "hit"})
+    answer = gateway.modrinth_version_file("0" * 40)
+    assert (answer.status, answer.ok, answer.body) == (404, False, None)
+
+
+def test_the_pool_reaches_resolve_and_the_modrinth_lookups(
+    fake: FakeGateway, gateway: ContentGateway
+) -> None:
+    fake.reply(200, {"files": []})
+    gateway.resolve([1], pool="jobs")
+    assert fake.last.headers["x-budget-pool"] == "jobs"
+    fake.reply(200, {}, headers={"x-cache": "hit"})
+    gateway.modrinth_version_file("0" * 40, pool="jobs")
+    assert fake.last.headers["x-budget-pool"] == "jobs"
+    fake.reply(200, {}, headers={"x-cache": "hit"})
+    gateway.modrinth_version_files(["0" * 40], pool="jobs")
+    assert fake.last.headers["x-budget-pool"] == "jobs"
 
 
 def test_resolve_posts_the_ids_and_waits_longer(fake: FakeGateway, gateway: ContentGateway) -> None:
@@ -437,6 +531,9 @@ def test_version_routes(fake: FakeGateway, gateway: ContentGateway) -> None:
     fake.reply(200, {"loader": "forge", "versions": []})
     gateway.loader_versions("forge")
     assert str(fake.last.url) == f"{BASE_URL}/v1/minecraft/loaders/forge/versions"
+    fake.reply(200, {"loader": "forge", "versions": []})
+    gateway.loader_versions(cast(Loader, "neo forge/x"))
+    assert str(fake.last.url) == f"{BASE_URL}/v1/minecraft/loaders/neo%20forge%2Fx/versions"
 
 
 def test_java_runtime_by_major_or_component(fake: FakeGateway, gateway: ContentGateway) -> None:
@@ -450,9 +547,9 @@ def test_java_runtime_by_major_or_component(fake: FakeGateway, gateway: ContentG
         str(fake.last.url)
         == f"{BASE_URL}/v1/minecraft/java?platform=mac-os-arm64&component=jre-legacy"
     )
-    with pytest.raises(ValueError, match="either major or component"):
+    with pytest.raises(TypeError, match="either major or component"):
         gateway.java_runtime("linux")  # type: ignore[call-overload]
-    with pytest.raises(ValueError, match="either major or component"):
+    with pytest.raises(TypeError, match="either major or component"):
         gateway.java_runtime("linux", major=21, component="java-runtime-delta")  # type: ignore[call-overload]
 
 
@@ -502,3 +599,19 @@ def test_the_client_closes_only_what_it_made(connect: Connect) -> None:
     made = connect(own_client=True)
     made.close()
     assert made._client.is_closed is True
+
+
+def test_a_client_it_makes_ignores_proxy_variables(
+    connect: Connect, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.test:3128")
+    made = connect(own_client=True)
+    assert made._client.trust_env is False
+    made.close()
+
+
+def test_the_api_error_type_has_the_generated_keys() -> None:
+    from content_gateway import ApiError, generated
+
+    assert ApiError.__required_keys__ == generated.ApiError.__required_keys__
+    assert ApiError.__optional_keys__ == generated.ApiError.__optional_keys__

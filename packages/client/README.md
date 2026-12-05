@@ -8,7 +8,7 @@ The package is on npm:
 pnpm add @createrington/content-gateway-client zod
 ```
 
-`zod` is a peer dependency: 4.6.6 or newer within zod 4, since earlier versions can exhaust memory while validating oversized constrained collections ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)). The schemas are built with `zod/v4`.
+`zod` is a peer dependency: 4.6.6 or newer within zod 4, since earlier versions can exhaust memory while validating oversized constrained collections ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)). The schemas are built with `zod/v4`. The package loads them on import, so zod is needed even by a consumer that only calls `resolve` or the version routes.
 
 ## Usage
 
@@ -32,20 +32,31 @@ const answer = await gateway.curseforge("mods/search", {
   query: { gameId: 432, searchFilter: "jei", classId: 6 },
 });
 if (!answer.ok) throw new Error(`CurseForge answered ${answer.status}`);
-const page = curseforgePage(curseforgeModSchema).parse(answer.body);
+const hit = curseforgeModSchema.pick({
+  id: true,
+  slug: true,
+  name: true,
+  summary: true,
+  downloadCount: true,
+});
+const page = curseforgePage(hit).parse(answer.body);
 ```
 
-`curseforge(path, request)` sends `api.curseforge.com/v1/<path>` through the gateway and answers whatever CurseForge answered: `status`, `ok`, `body` (parsed JSON, the text when it is not JSON, `null` when empty), `headers`, and `cache`, which is `hit`, `miss` or `stale` from the gateway's `X-Cache`. A `body` makes the request a `POST`; `fresh: true` asks CurseForge again instead of the cache; `pool` draws from another of the token's pools; `signal` aborts. Every method takes `signal` in its options, the wait for a refusal to end included.
+`curseforge(path, request)` sends `api.curseforge.com/v1/<path>` through the gateway and answers whatever CurseForge answered: `status`, `ok`, `body` (parsed JSON, the text when it is not JSON, `null` when empty), `headers`, and `cache`, which is `hit`, `miss` or `stale` from the gateway's `X-Cache`. A `body` other than `null` makes the request a `POST`; `fresh: true` asks CurseForge again instead of the cache; `pool` draws from another of the token's pools; `signal` aborts. Every method takes `signal` in its options, the wait for a refusal to end included.
 
-Only the gateway's own answers throw, as `ContentGatewayError` with the gateway's `code` (`BUDGET_SPENT`, `UPSTREAM_HOLD`, `UNAUTHORIZED`, ...), `status`, `pool` and `retryAfterMs`. `code` is `null` when the answer was not the gateway's JSON error at all, such as a proxy's HTML page, and `retryAfterMs` comes from `Retry-After` when the body does not carry it. `code` is typed as `ErrorCode`, the codes this version of the client knows (`KnownErrorCode`) or any other string: a newer gateway adds codes inside `/v1`, so a `switch` over it keeps a `default` branch. The gateway's own routes (`health`, `budget`, `resolve` and the version lists) also throw on any answer that is not the gateway's JSON object: a page from something else at the base URL, or CurseForge's own failure that `resolve` passes on with its status.
+Only the gateway's own answers throw, as `ContentGatewayError` with the gateway's `code` (`BUDGET_SPENT`, `UPSTREAM_HOLD`, `UNAUTHORIZED`, ...), `status`, `pool` and `retryAfterMs`, and the answer's `body` and `headers`. `code` is `null` when the answer was not the gateway's JSON error at all, such as a proxy's HTML page, and `retryAfterMs` comes from `Retry-After` when the body does not carry it. `code` is typed as `ErrorCode`, the codes this version of the client knows (`KnownErrorCode`) or any other string: a newer gateway adds codes inside `/v1`, so a `switch` over it keeps a `default` branch. The gateway's own routes (`health`, `budget`, `resolve` and the version lists) also throw on any answer that is not the gateway's JSON object: a page from something else at the base URL, or CurseForge's own failure that `resolve` passes on with its status.
 
-`modrinth(path, request)` sends `api.modrinth.com/v2/<path>` through the gateway the same way and answers a `PassthroughAnswer`; the calls draw from the pool's Modrinth budget. `modrinthVersionFile(sha1, options)` and `modrinthVersionFiles(hashes, options)` are the two SHA-1 lookups; their options are those of `modrinth()` without a method or body. Loose schemas exist for what consumers read: `modrinthProjectSchema`, `modrinthSearchSchema`, `modrinthVersionSchema`, `modrinthVersionFilesSchema`, `modrinthTagSchema` and `modrinthGameVersionSchema`; `modrinthFileUrl(version, sha1)` picks the address of the file itself on Modrinth's CDN.
+`modrinth(path, request)` sends `api.modrinth.com/v2/<path>` through the gateway the same way and answers a `PassthroughAnswer`; the calls draw from the pool's Modrinth budget. `modrinthVersionFile(sha1, options)` and `modrinthVersionFiles(hashes, options)` are the two SHA-1 lookups; their options are those of `modrinth()` without a method, body or query, since a query would make the gateway skip its per-hash cache. Loose schemas exist for what consumers read: `modrinthProjectSchema`, `modrinthSearchSchema`, `modrinthVersionSchema`, `modrinthVersionFilesSchema`, `modrinthTagSchema` and `modrinthGameVersionSchema`; `modrinthFileUrl(version, sha1)` picks the address of the file itself on Modrinth's CDN.
 
 `resolve(fileIds, { cdn, pool, fresh, waitUpToMs })` reads `/v1/resolve`: a download address per CurseForge file, from CurseForge's own link, else Modrinth's copy of the file found by SHA-1, else the file's built address on CurseForge's CDN when it answers a HEAD with the file's size (`cdn: false` skips that step). A file with a null `source` and `retry: true` could not be fully checked this time. The consumer downloads from the address itself; no bytes pass through the gateway. The gateway tries the three sources in a row, so a call can take 40 s at worst; `resolve()` therefore waits `RESOLVE_TIMEOUT_MS` (60 s) rather than the client's timeout, or `timeoutMs` in its options.
 
 `minecraftVersions({ type, loader })`, `minecraftVersion(id)` and `loaderVersions(loader, { minecraft })` read `/v1/minecraft/*`: Mojang's version list (releases by default, narrowed to what a loader builds for), one version with the Java major it needs, and a loader's builds (NeoForge, Forge, Fabric) with `stable` and `recommended` flags, all typed from `openapi.json`. `javaRuntime(platform, { major } | { component })` finds a Java runtime Mojang ships for a platform (`linux`, `windows-x64`, `mac-os-arm64` and the rest of Mojang's names), by Java major or by the `javaComponent` a version names, with the address, SHA-1 and size of Mojang's manifest of its files.
 
 `health()` reads `/v1/healthz` and `budget({ days })` reads `/v1/budget`, one `UpstreamBudget` for CurseForge and one for Modrinth with the last `days` UTC days of counts (14 when left out, more than the gateway's `historyDays` answers the days kept), both typed from `openapi.json`. The `paths` and `components` types of the document are exported for anything else.
+
+### Batch sizes
+
+One call of `POST mods`, `POST mods/files`, `POST fingerprints`, `POST fingerprints/432`, `modrinthVersionFiles` or `resolve` takes up to 1000 distinct ids, which the gateway splits into the upstream's own batches; more answer `400 INVALID_BODY`. A batch that needs more calls than a whole minute allows answers `413 REQUEST_TOO_LARGE`: split it.
 
 ### Waiting out a refusal
 
@@ -58,7 +69,7 @@ const answer = await gateway.curseforge("mods", {
 });
 ```
 
-The call is sent again after each refusal that fits in what is left of `waitUpToMs`; one that does not fit throws at once. A request answering a user should leave it unset and pass the `retryAfterMs` on.
+The call is sent again after each refusal that fits in what is left of `waitUpToMs`; one that does not fit throws at once. Only the gateway's own `503` is waited out: `413 REQUEST_TOO_LARGE` would be refused again, and an upstream's `503` is CurseForge's or Modrinth's answer, so both come back at once. A request answering a user should leave it unset and pass the `retryAfterMs` on.
 
 ### Timeouts and connections
 
