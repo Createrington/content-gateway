@@ -1,5 +1,6 @@
 import {
   checkout,
+  fail,
   fetch,
   git,
   gitOrFail,
@@ -28,7 +29,40 @@ if (branch === base || branch === "HEAD") {
   );
   process.exit(0);
 }
+function isAncestor(commit, of) {
+  try {
+    git(["merge-base", "--is-ancestor", commit, of]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A squash merge leaves no commit of the branch in base, so compare one commit
+// holding the branch's whole change against base's patches.
+function isSquashed(commit, into) {
+  const forkPoint = git(["merge-base", into, commit]);
+  const squashed = git([
+    "commit-tree",
+    `${commit}^{tree}`,
+    "-p",
+    forkPoint,
+    "-m",
+    "squash",
+  ]);
+  return git(["cherry", into, squashed]).startsWith("-");
+}
+
+if (isAncestor(branch, base)) console.log(`${branch} is merged into ${base}.`);
+else if (isSquashed(branch, base))
+  console.log(`${branch} is squash merged into ${base}.`);
+else if (force) console.log(`${branch} is not in ${base}, deleting it anyway.`);
+else {
+  fail(
+    `Kept ${branch}: its changes are not in ${base}. To delete it anyway: pnpm branch:done --force`,
+  );
+}
 gitOrFail(
-  ["branch", force ? "-D" : "-d", branch],
-  `Kept ${branch}: git does not see it as merged into ${base}. If it was squash merged, run: pnpm branch:done --force`,
+  ["branch", "-D", branch],
+  `Could not delete ${branch}, see git's message above.`,
 );

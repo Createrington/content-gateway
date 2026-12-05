@@ -3,8 +3,9 @@ import { test } from "node:test";
 import { subjectProblem } from "./check-commits.mjs";
 import { topHeading, versionProblems } from "./check-python-version.mjs";
 import {
+  buildEnvNames,
   envNames,
-  inReadmeTable,
+  envProblems,
   licenceProblems,
   linesWith,
   lockedVersion,
@@ -99,11 +100,43 @@ test("envNames reads the variable constants of config.rs", () => {
   assert.deepEqual(envNames(config), ["CONTENT_GATEWAY_HOST", "REDIS_URL"]);
 });
 
-test("inReadmeTable wants the variable as a row of its own", () => {
-  const readme =
-    "Set `REDIS_URL` first.\n| `CONTENT_GATEWAY_PORT` | `5005` | Port |";
-  assert.equal(inReadmeTable(readme, "CONTENT_GATEWAY_PORT"), true);
-  assert.equal(inReadmeTable(readme, "REDIS_URL"), false);
+test("buildEnvNames reads the option_env! calls", () => {
+  const health = [
+    'commit: option_env!("CONTENT_GATEWAY_COMMIT"),',
+    'version: env!("CARGO_PKG_VERSION"),',
+  ].join("\n");
+  assert.deepEqual(buildEnvNames(health), ["CONTENT_GATEWAY_COMMIT"]);
+});
+
+test("a variable the server reads needs a README row and a mention in .env.example", () => {
+  const problems = envProblems({
+    runtime: ["CONTENT_GATEWAY_PORT", "REDIS_URL"],
+    buildTime: [],
+    example: "# Set REDIS_URL too.\nCONTENT_GATEWAY_PORT=5005\n",
+    readme:
+      "Set `REDIS_URL` first.\n| `CONTENT_GATEWAY_PORT` | `5005` | Port |",
+  });
+  assert.deepEqual(problems, [
+    "REDIS_URL is read by the server but missing from the README's configuration table",
+  ]);
+});
+
+test("a documented variable the server does not read is a problem, build-time ones aside", () => {
+  const problems = envProblems({
+    runtime: ["CONTENT_GATEWAY_PORT"],
+    buildTime: ["CONTENT_GATEWAY_COMMIT"],
+    example: "CONTENT_GATEWAY_PORT=5005\n#CONTENT_GATEWAY_RETIRED=1\n",
+    readme: [
+      "| `CONTENT_GATEWAY_PORT` | `5005` | Port |",
+      "| `CONTENT_GATEWAY_COMMIT` | Commit |",
+      "| `OLD_URL` | | Gone |",
+      "| `GET /v1/healthz` | none | Health |",
+    ].join("\n"),
+  });
+  assert.deepEqual(problems, [
+    ".env.example sets CONTENT_GATEWAY_RETIRED, which the server does not read",
+    "The README has a row for OLD_URL, which the server does not read",
+  ]);
 });
 
 test("linesWith gives one-based line numbers", () => {
@@ -182,4 +215,15 @@ test("a package licence must be the root one, line endings aside", () => {
   });
   assert.match(problem, /^packages\/python-client\/LICENSE differs/);
   assert.deepEqual(rest, []);
+});
+
+test("a package without a licence is a problem", () => {
+  const root = "MIT License\n";
+  assert.deepEqual(
+    licenceProblems(root, {
+      "packages/client/LICENSE": root,
+      "packages/python-client/LICENSE": null,
+    }),
+    ["packages/python-client/LICENSE is missing: copy the root LICENSE"],
+  );
 });

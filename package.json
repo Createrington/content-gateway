@@ -38,7 +38,7 @@
   },
   "lint-staged": {
     "*.{ts,js,mjs,cjs,json,md,yml,yaml}": "prettier --write",
-    "*.rs": "cargo fmt --",
+    "*.rs": "rustfmt --edition 2024",
     "packages/python-client/**/*.py": [
       "node scripts/uv.mjs run --directory packages/python-client ruff format",
       "node scripts/uv.mjs run --directory packages/python-client ruff check --fix"
