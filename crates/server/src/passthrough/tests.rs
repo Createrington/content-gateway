@@ -72,6 +72,21 @@ async fn a_fresh_answer_comes_from_the_cache_and_counts_as_a_hit() {
 }
 
 #[tokio::test]
+async fn a_head_is_answered_like_a_get_from_the_cache() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let gateway = gateway(&mock);
+    get(&gateway.router, "/v1/curseforge/mods/1").await;
+
+    let head = send(&gateway.router, Request::head("/v1/curseforge/mods/1"), "").await;
+    assert_eq!(
+        (head.status, head.header("x-cache")),
+        (StatusCode::OK, Some("hit"))
+    );
+    assert_eq!(mock.calls(), 1);
+    assert_eq!(mock.seen()[0].method, "GET");
+}
+
+#[tokio::test]
 async fn the_order_of_query_parameters_does_not_matter_to_the_cache() {
     let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);

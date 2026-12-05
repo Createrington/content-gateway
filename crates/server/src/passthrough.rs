@@ -150,11 +150,11 @@ impl FromRequest<Arc<AppState>> for Request {
         let pool = Pool::from_request_parts(&mut parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
-        let (method, uri, headers) = (
-            parts.method.clone(),
-            parts.uri.clone(),
-            parts.headers.clone(),
-        );
+        let method = match parts.method {
+            Method::HEAD => Method::GET,
+            ref method => method.clone(),
+        };
+        let (uri, headers) = (parts.uri.clone(), parts.headers.clone());
         let body = if method == Method::POST {
             Bytes::from_request(axum::extract::Request::from_parts(parts, body), state)
                 .await
