@@ -12,6 +12,7 @@ import type {
   VersionFilesRequest,
   paths,
 } from "./gateway.js";
+import type { BudgetedOptions, Query, RequestOptions } from "./options.js";
 import type {
   Call,
   Method,
@@ -22,7 +23,6 @@ import type {
   RouteQuery,
 } from "./routes.js";
 import {
-  CACHE_STATUSES,
   asApiError,
   attemptSignal,
   fillPath,
@@ -34,6 +34,7 @@ import {
   retryAfterMs,
   signalOf,
   sleep,
+  type CacheStatus,
 } from "./transport.js";
 
 /** How long one request to the gateway may take, above the 12 s its version routes wait at most and the 10 s it gives an upstream. */
@@ -57,27 +58,6 @@ export interface ContentGatewayOptions {
   timeoutMs?: number;
   /** The `fetch` to send with. Node's own by default, which keeps connections to the gateway open. */
   fetch?: typeof globalThis.fetch;
-}
-
-/** Query parameters as an object; `null` and `undefined` values are left out. */
-export type Query =
-  | URLSearchParams
-  | Record<string, string | number | boolean | null | undefined>;
-
-/** What every call takes. */
-export interface RequestOptions {
-  /** Aborts the call, the wait for a refusal to end included. */
-  signal?: AbortSignal;
-}
-
-/** What a call that draws from the budget takes. */
-export interface BudgetedOptions extends RequestOptions {
-  /** The pool this call draws from instead of the client's. */
-  pool?: string;
-  /** Ask the upstream again instead of answering from the cache (`Cache-Control: no-cache`). */
-  fresh?: boolean;
-  /** How long to wait out the gateway's refusals, in milliseconds, for background callers. */
-  waitUpToMs?: number;
 }
 
 /** What a passthrough call takes besides its method and body. */
@@ -139,9 +119,6 @@ export type JavaRuntimeOptions = (
     }
 ) &
   RequestOptions;
-
-/** How the gateway answered a passthrough call, from `X-Cache`. */
-export type CacheStatus = (typeof CACHE_STATUSES)[number];
 
 /** What an upstream (CurseForge or Modrinth) answered through the gateway. */
 export interface PassthroughAnswer {

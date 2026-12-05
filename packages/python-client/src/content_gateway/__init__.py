@@ -1,4 +1,3 @@
-from ._gateway import CacheStatus, Method, PassthroughAnswer, Query, QueryValue
 from .client import DEFAULT_TIMEOUT, RESOLVE_TIMEOUT, AsyncContentGateway, ContentGateway
 from .errors import ApiError, ContentGatewayError, ErrorCode, KnownErrorCode
 from .generated import (
@@ -29,6 +28,7 @@ from .generated import (
 )
 from .generated import Source as BudgetSource
 from .modrinth import MODRINTH_CDN_HOST, modrinth_file_url
+from .types import CacheStatus, Method, PassthroughAnswer, Query, QueryValue
 
 __all__ = [
     "DEFAULT_TIMEOUT",

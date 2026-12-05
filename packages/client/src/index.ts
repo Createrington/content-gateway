@@ -1,11 +1,11 @@
 export { ContentGatewayError } from "./errors.js";
+export type { BudgetedOptions, Query, RequestOptions } from "./options.js";
+export type { CacheStatus } from "./transport.js";
 export {
   ContentGateway,
   DEFAULT_TIMEOUT_MS,
   RESOLVE_TIMEOUT_MS,
   type BudgetOptions,
-  type BudgetedOptions,
-  type CacheStatus,
   type ContentGatewayOptions,
   type CurseForgeAnswer,
   type CurseForgeMethod,
@@ -18,8 +18,6 @@ export {
   type PassthroughMethod,
   type PassthroughOptions,
   type PassthroughRequest,
-  type Query,
-  type RequestOptions,
   type ResolveOptions,
 } from "./client.js";
 export type {

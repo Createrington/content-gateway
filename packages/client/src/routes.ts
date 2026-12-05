@@ -1,4 +1,4 @@
-import type { BudgetedOptions, Query } from "./client.js";
+import type { BudgetedOptions, Query } from "./options.js";
 import type { paths } from "./gateway.js";
 
 export type Method = "get" | "post";

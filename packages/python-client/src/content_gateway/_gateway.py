@@ -13,33 +13,13 @@ import httpx
 
 from .errors import ApiError, ContentGatewayError
 from .generated import Loader, ResolveRequest, VersionFilesRequest, VersionFilter
-
-CacheStatus = Literal["hit", "miss", "stale"]
-"""How the gateway answered a passthrough call, from `X-Cache`."""
-
-QueryValue = str | int | float | bool | None
-
-Query = Mapping[str, QueryValue] | Sequence[tuple[str, QueryValue]]
-"""Query parameters, as a mapping or as pairs, which may repeat a name; `None` values are left out and booleans become `true` or `false`."""
-
-Method = Literal["GET", "POST"]
+from .types import CacheStatus, Method, PassthroughAnswer, Query
 
 _CACHE_HEADER = "x-cache"
 _POOL_HEADER = "x-budget-pool"
 _CACHE_STATUSES: tuple[CacheStatus, ...] = ("hit", "miss", "stale")
 _JSON_TYPE = re.compile(r"\bjson\b", re.IGNORECASE)
 _SECONDS = re.compile(r"^\d+$")
-
-
-@dataclass(frozen=True, slots=True)
-class PassthroughAnswer:
-    """What an upstream (CurseForge or Modrinth) answered through the gateway."""
-
-    status: int
-    ok: bool
-    cache: CacheStatus
-    body: Any
-    headers: httpx.Headers
 
 
 @dataclass(frozen=True, slots=True)

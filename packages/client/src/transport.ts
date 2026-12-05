@@ -1,7 +1,10 @@
-import type { Query, RequestOptions } from "./client.js";
+import type { Query, RequestOptions } from "./options.js";
 import type { ApiError } from "./gateway.js";
 
-export const CACHE_STATUSES = ["hit", "miss", "stale"] as const;
+const CACHE_STATUSES = ["hit", "miss", "stale"] as const;
+
+/** How the gateway answered a passthrough call, from `X-Cache`. */
+export type CacheStatus = (typeof CACHE_STATUSES)[number];
 
 export function signalOf(
   options: RequestOptions | AbortSignal,
@@ -44,9 +47,7 @@ export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isCacheStatus(
-  value: string | null,
-): value is (typeof CACHE_STATUSES)[number] {
+export function isCacheStatus(value: string | null): value is CacheStatus {
   return (CACHE_STATUSES as readonly string[]).includes(value ?? "");
 }
 

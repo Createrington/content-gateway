@@ -7,7 +7,7 @@ from typing import Any, Self, cast, overload
 
 import httpx
 
-from ._gateway import Method, PassthroughAnswer, Query, _Gateway, _Request
+from ._gateway import _Gateway, _Request
 from .generated import (
     BudgetSnapshot,
     Health,
@@ -19,6 +19,7 @@ from .generated import (
     Resolved,
     VersionFilter,
 )
+from .types import Method, PassthroughAnswer, Query
 
 DEFAULT_TIMEOUT = 15.0
 """How long each phase of a request to the gateway may take (connecting, a read, a write), in seconds, above the 12 s its version routes wait at most and the 10 s it gives an upstream."""
