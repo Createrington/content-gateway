@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     clock::TestClock,
-    test_support::{NOV_3_2026_20H, TestRedis},
+    test_support::{NOV_3_2026_20H, TestRedis, unreachable_redis_on},
 };
 
 fn pool(consumer: &str, name: &str) -> Pool {
@@ -1074,9 +1074,7 @@ async fn counts_reach_redis_without_waiting_for_the_exit() {
 #[tokio::test]
 async fn falls_back_to_memory_when_redis_does_not_answer() {
     let clock = TestClock::at(NOV_3_2026_20H);
-    let store = Arc::new(
-        RedisStore::open("redis://127.0.0.1:1", "content-gateway-test", clock.clone()).unwrap(),
-    );
+    let store = unreachable_redis_on(clock.clone());
     let budget = Budget::new(
         upstream::Source::CurseForge,
         2,

@@ -350,6 +350,65 @@ async fn a_stale_answer_is_served_when_the_budget_refuses() {
 }
 
 #[tokio::test]
+async fn a_4xx_on_refresh_is_passed_on_instead_of_the_old_answer() {
+    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+        0 => reply(200, r#"{"data":"old"}"#),
+        _ => reply(403, r#"{"error":"forbidden"}"#),
+    })
+    .await;
+    let gateway = gateway(&mock);
+    get(&gateway.router, "/v1/curseforge/mods/1").await;
+    gateway.clock.advance(2 * HOUR_MS);
+
+    let refreshed = get(&gateway.router, "/v1/curseforge/mods/1").await;
+    assert_eq!(
+        (refreshed.status, refreshed.header("x-cache")),
+        (StatusCode::FORBIDDEN, Some("miss"))
+    );
+    assert_eq!(refreshed.body, r#"{"error":"forbidden"}"#);
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_404_on_a_route_without_a_not_found_time_asks_again() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(404, "")).await;
+    let gateway = gateway(&mock);
+    for _ in 0..2 {
+        let got = get(&gateway.router, "/v1/curseforge/mods/1/files").await;
+        assert_eq!(
+            (got.status, got.header("x-cache")),
+            (StatusCode::NOT_FOUND, Some("miss"))
+        );
+    }
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_redis_that_is_down_leaves_the_cache_and_the_budget_to_memory() {
+    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let gateway = gateway_with(
+        &mock,
+        GatewayWith {
+            redis: Some(unreachable_redis()),
+            ..GatewayWith::default()
+        },
+    );
+    for cache in ["miss", "hit"] {
+        let got = get(&gateway.router, "/v1/curseforge/mods/1").await;
+        assert_eq!(
+            (got.status, got.header("x-cache")),
+            (StatusCode::OK, Some(cache))
+        );
+        assert_eq!(got.body, r#"{"data":{"id":1}}"#);
+    }
+    assert_eq!(mock.calls(), 1);
+    let snapshot = gateway.state.curseforge_budget.snapshot().await;
+    assert_eq!(snapshot.used, 1);
+    let counts = &snapshot.days[0].pools[0].counts;
+    assert_eq!((counts.calls, counts.hits), (1, 1));
+}
+
+#[tokio::test]
 async fn an_error_answer_is_passed_on_and_not_kept() {
     let mock = Mock::start(Duration::ZERO, |_, _| reply(500, r#"{"error":"boom"}"#)).await;
     let gateway = gateway(&mock);

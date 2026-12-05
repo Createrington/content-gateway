@@ -615,10 +615,7 @@ fn decode(bytes: Vec<u8>) -> Option<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        clock::SystemClock,
-        test_support::{TestRedis, until},
-    };
+    use crate::test_support::{TestRedis, unreachable_redis, until};
 
     fn entry(body: &'static str) -> Arc<Entry> {
         Arc::new(Entry::new(
@@ -800,8 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn entries_past_a_full_queue_stay_in_memory() {
-        let store = RedisStore::open("redis://127.0.0.1:1", "test", Arc::new(SystemClock)).unwrap();
-        let cache = AnswerCache::new(Some(Arc::new(store)));
+        let cache = AnswerCache::new(Some(unreachable_redis()));
         let full = cache.redis.as_ref().unwrap().writer.full.clone();
         let keys: Vec<String> = (0..=MOST_WRITES_QUEUED)
             .map(|id| format!("mod:{id}"))

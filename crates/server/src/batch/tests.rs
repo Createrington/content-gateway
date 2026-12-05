@@ -47,7 +47,7 @@ fn curseforge(_: usize, seen: &Seen) -> Reply {
         uri => {
             let segments: Vec<&str> = uri.trim_start_matches("/v1/").split('/').collect();
             match segments.as_slice() {
-                ["mods", id] => reply(
+                ["mods", id] if known(&id.parse().unwrap()) => reply(
                     200,
                     format!(r#"{{"data":{}}}"#, mod_row(id.parse().unwrap())),
                 ),
@@ -149,6 +149,24 @@ async fn only_the_ids_not_kept_are_asked_for() {
         format!(r#"{{"data":[{},{}]}}"#, mod_row(1), mod_row(2))
     );
     assert_eq!(mock.seen()[1].body, r#"{"modIds":[2]}"#);
+}
+
+#[tokio::test]
+async fn a_404_from_the_single_route_answers_a_later_batch_without_the_id() {
+    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let gateway = gateway(&mock);
+    let single = get(&gateway.router, "/v1/curseforge/mods/1000").await;
+    assert_eq!(single.status, StatusCode::NOT_FOUND);
+
+    let got = post_json(
+        &gateway.router,
+        "/v1/curseforge/mods",
+        r#"{"modIds":[1000,1]}"#,
+    )
+    .await;
+    assert_eq!(got.body, format!(r#"{{"data":[{}]}}"#, mod_row(1)));
+    assert_eq!(mock.calls(), 2);
+    assert_eq!(mock.seen()[1].body, r#"{"modIds":[1]}"#);
 }
 
 #[tokio::test]
