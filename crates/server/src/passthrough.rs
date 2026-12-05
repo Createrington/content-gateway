@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
+    extract::{FromRequest, FromRequestParts, Path},
     http::{HeaderMap, Method, StatusCode, Uri, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
 };
@@ -9,12 +10,9 @@ use axum::{
 use crate::{
     app::AppState,
     auth::Pool,
-    batch::{self, Batch},
     cache::{AnswerCache, CacheStatus, Entry, LoadFailure, Outcome, load_key},
-    curseforge::{self, Share},
     error::ApiError,
-    load::{self, How, PerId},
-    modrinth,
+    load::{self, How},
     reply::{failed, respond},
     upstream::Source,
 };
@@ -124,64 +122,123 @@ pub struct Request {
     pub body: Bytes,
 }
 
-/// What `{method} {path}` of `source` answers, from the cache while it is fresh.
-pub async fn passthrough(state: Arc<AppState>, source: Source, request: Request) -> Response {
-    let Request {
-        path,
-        pool,
-        method,
-        uri,
-        headers,
-        body,
-    } = request;
-    let segments: Vec<&str> = path.split('/').collect();
+impl Request {
+    pub fn query(&self) -> Option<&str> {
+        self.uri.query()
+    }
+
+    pub fn has_query(&self) -> bool {
+        self.query().is_some_and(|query| !query.is_empty())
+    }
+
+    pub fn forced(&self) -> bool {
+        wants_fresh(&self.headers)
+    }
+}
+
+impl FromRequest<Arc<AppState>> for Request {
+    type Rejection = Response;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let (mut parts, body) = request.into_parts();
+        let Path(path) = Path::<String>::from_request_parts(&mut parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let pool = Pool::from_request_parts(&mut parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let (method, uri, headers) = (
+            parts.method.clone(),
+            parts.uri.clone(),
+            parts.headers.clone(),
+        );
+        let body = if method == Method::POST {
+            Bytes::from_request(axum::extract::Request::from_parts(parts, body), state)
+                .await
+                .map_err(IntoResponse::into_response)?
+        } else {
+            Bytes::new()
+        };
+        Ok(Self {
+            path,
+            pool,
+            method,
+            uri,
+            headers,
+            body,
+        })
+    }
+}
+
+/// How the answers of a route are kept.
+pub struct Keeping {
+    pub freshness: Freshness,
+    /// The key the answer is kept under, when it is not the path and its query.
+    pub key: Option<String>,
+    /// Reads the row of a found answer and its owner, so the upstream's batch route can answer from the entry.
+    pub row_of: Option<RowOf>,
+    /// An entry kept for another route that answers this one while it is found and belongs to the owner.
+    pub owned: Option<Owned>,
+}
+
+pub type RowOf = fn(&Bytes) -> Option<(Bytes, Option<u64>)>;
+
+#[derive(Debug, Clone)]
+pub struct Owned {
+    pub key: String,
+    pub owner: u64,
+}
+
+/// The routes of one upstream: those it answers per id, and how its other answers are kept.
+pub trait Routes {
+    const SOURCE: Source;
+
+    /// The answer to a route kept per id, or `None` when the request goes through the passthrough.
+    fn special(
+        state: &Arc<AppState>,
+        request: &Request,
+        segments: &[&str],
+    ) -> impl Future<Output = Option<Response>> + Send;
+
+    /// How a `GET` of the route is kept, or `None` when it is asked each time.
+    fn keeping(segments: &[&str], query: Option<&str>) -> Option<Keeping>;
+}
+
+/// What `{method} {path}` of the upstream of `R` answers, from the cache while it is fresh.
+pub async fn answer<R: Routes>(state: Arc<AppState>, request: Request) -> Response {
+    let source = R::SOURCE;
+    let segments: Vec<&str> = request.path.split('/').collect();
     if !segments
         .iter()
         .all(|segment| valid_segment(source, segment))
     {
         return ApiError::invalid_path(source).into_response();
     }
-    let query = uri.query().map(str::to_owned);
-    let forced = wants_fresh(&headers);
-    let no_query = query.as_deref().is_none_or(str::is_empty);
-
-    match (source, method.clone(), segments.as_slice()) {
-        (Source::CurseForge, Method::POST, _) if no_query => {
-            if let Some(batch) = Batch::of(&segments)
-                && let Some(ids) = batch.ids(&body)
-            {
-                return batch::answer(state, pool, batch, ids, forced).await;
-            }
-        }
-        (Source::Modrinth, Method::POST, ["version_files"])
-            if no_query && modrinth::sha1_body(&body) =>
-        {
-            return modrinth::version_files(state, pool, &body, forced).await;
-        }
-        (Source::Modrinth, Method::GET, ["version_file", hash])
-            if modrinth::sha1_query(query.as_deref()) =>
-        {
-            return modrinth::version_file(state, pool, hash, forced).await;
-        }
-        _ => {}
+    if let Some(response) = R::special(&state, &request, &segments).await {
+        return response;
     }
-
-    let freshness = match (method == Method::GET, source) {
-        (true, Source::CurseForge) => curseforge::freshness(&segments),
-        (true, Source::Modrinth) => modrinth::freshness(&segments),
-        (false, _) => None,
+    let keeping = match request.method {
+        Method::GET => R::keeping(&segments, request.query()),
+        _ => None,
     };
-    let Some(freshness) = freshness else {
+    let forced = request.forced();
+    let query = request.query().map(str::to_owned);
+    let Request {
+        path,
+        pool,
+        method,
+        body,
+        ..
+    } = request;
+    let Some(keeping) = keeping else {
         return uncached(state, source, pool, method, path, query, body).await;
     };
-    let share = match source {
-        Source::CurseForge => curseforge::share_of(&segments, query.as_deref()),
-        Source::Modrinth => None,
-    };
-    let key = match share {
-        Some(Share::Mod(project)) => Batch::Mods.key(&project),
-        _ => source.key(&cache_key(&path, query.as_deref())),
-    };
+    let key = keeping
+        .key
+        .unwrap_or_else(|| source.key(&cache_key(&path, query.as_deref())));
     let get = Get {
         state,
         source,
@@ -189,8 +246,9 @@ pub async fn passthrough(state: Arc<AppState>, source: Source, request: Request)
         key,
         path,
         query,
-        freshness,
-        share,
+        freshness: keeping.freshness,
+        row_of: keeping.row_of,
+        owned: keeping.owned,
         how: How {
             forced,
             deadline: None,
@@ -236,39 +294,35 @@ struct Get {
     path: String,
     query: Option<String>,
     freshness: Freshness,
-    share: Option<Share>,
+    row_of: Option<RowOf>,
+    owned: Option<Owned>,
     how: How,
 }
 
-fn file_of(project: u64, entry: &Arc<Entry>) -> bool {
-    entry.answer.status == StatusCode::OK && entry.owner == Some(project)
+fn owned_by(owner: u64, entry: &Arc<Entry>) -> bool {
+    entry.answer.status == StatusCode::OK && entry.owner == Some(owner)
 }
 
 impl Get {
     async fn answer(mut self) -> Response {
         let (state, source, pool) = (self.state.clone(), self.source, self.pool.clone());
         let budget = state.budget_of(source);
-        let mut project = None;
-        if let Some(Share::File {
-            project: owner,
-            file,
-        }) = self.share
-        {
-            let shared = Batch::Files.key(&file);
+        let mut reading_owned = None;
+        if let Some(Owned { key: shared, owner }) = self.owned.clone() {
             let now = state.clock.now_ms();
             let kept = state.cache.lookup(&shared, now).await;
-            let kept = kept.filter(|entry| file_of(owner, entry));
+            let kept = kept.filter(|entry| owned_by(owner, entry));
             let given = match kept {
                 Some(entry) if !self.how.forced && entry.is_fresh(now) => Some(Ok(entry)),
                 Some(_) => {
                     self.key = shared;
-                    project = Some(owner);
+                    reading_owned = Some(owner);
                     None
                 }
-                None => self.batch_loading(&shared).await,
+                None => self.owner_loading(&shared).await,
             };
             match given {
-                Some(Ok(entry)) if file_of(owner, &entry) => {
+                Some(Ok(entry)) if owned_by(owner, &entry) => {
                     budget.record_hit(&pool);
                     return respond(&entry.answer, CacheStatus::Hit);
                 }
@@ -280,7 +334,7 @@ impl Get {
         }
         let read = move |entry: &Arc<Entry>| {
             let readable = entry.answer.status == StatusCode::NOT_FOUND
-                || project.is_none_or(|project| file_of(project, entry));
+                || reading_owned.is_none_or(|owner| owned_by(owner, entry));
             readable.then(|| entry.clone())
         };
         let (key, how) = (self.key.clone(), self.how);
@@ -293,7 +347,7 @@ impl Get {
         }
     }
 
-    async fn batch_loading(&self, shared: &str) -> Option<Result<Arc<Entry>, LoadFailure>> {
+    async fn owner_loading(&self, shared: &str) -> Option<Result<Arc<Entry>, LoadFailure>> {
         let load_key = load_key(shared.to_owned(), self.how.forced);
         let waiting = self.state.cache.running(&load_key)?;
         Some(
@@ -305,15 +359,11 @@ impl Get {
 
     async fn fetch(self) -> Outcome {
         let state = &self.state;
-        let shared = match self.share {
-            Some(Share::File { project, file }) => Some((project, Batch::Files.key(&file))),
-            _ => None,
-        };
         if !self.how.forced
-            && let Some((project, key)) = &shared
-            && let Some(entry) = state.cache.get(key)
+            && let Some(owned) = &self.owned
+            && let Some(entry) = state.cache.get(&owned.key)
             && entry.is_fresh(state.clock.now_ms())
-            && file_of(*project, &entry)
+            && owned_by(owned.owner, &entry)
         {
             return Outcome::not_called(Ok(entry));
         }
@@ -346,15 +396,15 @@ impl Get {
         let found = answer.status == StatusCode::OK;
         let mut entry = Entry::new(answer, state.clock.now_ms(), fresh_ms);
         if found
-            && self.share.is_some()
-            && let Some((row, owner)) = batch::row_of(&entry.answer.body)
+            && let Some(row_of) = self.row_of
+            && let Some((row, owner)) = row_of(&entry.answer.body)
         {
             entry.row = Some(row);
             entry.owner = owner;
         }
         let entry = Arc::new(entry);
-        let key = match &shared {
-            Some((project, key)) if entry.row.is_some() && entry.owner == Some(*project) => key,
+        let key = match &self.owned {
+            Some(owned) if entry.row.is_some() && entry.owner == Some(owned.owner) => &owned.key,
             _ => &self.key,
         };
         state.cache.insert(key, entry.clone());

@@ -1,20 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
-use axum::{
-    body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, Method, Uri},
-    response::Response,
-};
+use axum::{extract::State, http::Method, response::Response};
 
 use crate::{
     app::AppState,
-    auth::Pool,
-    batch::Batch,
+    batch::{self, Batch},
     clock::{DAY_MS, HOUR_MS, MINUTE_MS},
     error::ApiError,
     load::PerId,
-    passthrough::{self, Freshness, fresh},
+    passthrough::{self, Freshness, Keeping, Owned, Request, Routes, RowOf, fresh},
     upstream::Source,
 };
 
@@ -26,7 +20,7 @@ fn is_id(segment: &str) -> bool {
 }
 
 /// The cache table of the CurseForge routes.
-pub fn freshness(segments: &[&str]) -> Option<Freshness> {
+fn freshness(segments: &[&str]) -> Option<Freshness> {
     match segments {
         ["mods", "search"] => fresh(5 * MINUTE_MS, None),
         ["categories"] | ["minecraft", "version"] | ["minecraft", "modloader"] => {
@@ -52,7 +46,7 @@ pub fn freshness(segments: &[&str]) -> Option<Freshness> {
 
 /// A single-id route whose answer is one row of a batch, kept under the batch's key for the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Share {
+enum Share {
     Mod(u64),
     File { project: u64, file: u64 },
 }
@@ -64,7 +58,7 @@ fn shared_id(segment: &str) -> Option<u64> {
         .filter(|id: &u64| id.to_string() == segment)
 }
 
-pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
+fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
     if query.is_some_and(|query| !query.is_empty()) {
         return None;
     }
@@ -75,6 +69,46 @@ pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
             file: shared_id(file)?,
         }),
         _ => None,
+    }
+}
+
+struct Api;
+
+impl Routes for Api {
+    const SOURCE: Source = Source::CurseForge;
+
+    async fn special(
+        state: &Arc<AppState>,
+        request: &Request,
+        segments: &[&str],
+    ) -> Option<Response> {
+        if request.method != Method::POST || request.has_query() {
+            return None;
+        }
+        let batch = Batch::of(segments)?;
+        let ids = batch.ids(&request.body)?;
+        let pool = request.pool.clone();
+        Some(batch::answer(state.clone(), pool, batch, ids, request.forced()).await)
+    }
+
+    fn keeping(segments: &[&str], query: Option<&str>) -> Option<Keeping> {
+        let freshness = freshness(segments)?;
+        let share = share_of(segments, query);
+        Some(Keeping {
+            freshness,
+            key: match share {
+                Some(Share::Mod(project)) => Some(Batch::Mods.key(&project)),
+                _ => None,
+            },
+            row_of: share.map(|_| batch::row_of as RowOf),
+            owned: match share {
+                Some(Share::File { project, file }) => Some(Owned {
+                    key: Batch::Files.key(&file),
+                    owner: project,
+                }),
+                _ => None,
+            },
+        })
     }
 }
 
@@ -109,24 +143,9 @@ pub fn share_of(segments: &[&str], query: Option<&str>) -> Option<Share> {
 )]
 pub async fn passthrough_get(
     State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    pool: Pool,
-    uri: Uri,
-    headers: HeaderMap,
+    request: passthrough::Request,
 ) -> Response {
-    passthrough::passthrough(
-        state,
-        Source::CurseForge,
-        passthrough::Request {
-            path,
-            pool,
-            method: Method::GET,
-            uri,
-            headers,
-            body: Bytes::new(),
-        },
-    )
-    .await
+    passthrough::answer::<Api>(state, request).await
 }
 
 /// What `POST api.curseforge.com/v1/{path}` answers to this body.
@@ -161,25 +180,9 @@ pub async fn passthrough_get(
 )]
 pub async fn passthrough_post(
     State(state): State<Arc<AppState>>,
-    Path(path): Path<String>,
-    pool: Pool,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: passthrough::Request,
 ) -> Response {
-    passthrough::passthrough(
-        state,
-        Source::CurseForge,
-        passthrough::Request {
-            path,
-            pool,
-            method: Method::POST,
-            uri,
-            headers,
-            body,
-        },
-    )
-    .await
+    passthrough::answer::<Api>(state, request).await
 }
 
 #[cfg(test)]
