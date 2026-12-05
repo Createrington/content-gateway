@@ -14,7 +14,9 @@ The generated `TypedDict`s mark the keys the gateway always sends as required (`
 
 `query` also takes a sequence of `(name, value)` pairs, which may repeat a name (`QueryValue`, new export, is the type of a value). `loader_versions` encodes the loader in the path, as the other routes do. `__enter__` and `__aenter__` return `Self`.
 
-A client the gateway makes itself has `trust_env=False`: `HTTP_PROXY` and the other proxy variables no longer send the bearer token through a proxy. Pass your own `httpx.Client` to use one.
+When no `client` is passed, the `httpx` client `ContentGateway` and `AsyncContentGateway` make has `trust_env=False`: `HTTP_PROXY` and the other proxy variables no longer send the bearer token through a proxy. It also ignores `SSL_CERT_FILE`, `SSL_CERT_DIR` and `.netrc`, which httpx reads under the same switch. Pass your own `httpx.Client` to use a proxy or a CA of your own.
+
+`java_runtime` raises `TypeError` instead of `ValueError` when given neither or both of `major` and `component`, as the TypeScript client and the GET-with-a-body check do.
 
 The README gives `resolve`'s real `cdn=None` default, says that the client's `timeout` overrides that of a passed `httpx.Client`, and names the 1000-id caps and that `413 REQUEST_TOO_LARGE` and an upstream's `503` are never waited out.
 

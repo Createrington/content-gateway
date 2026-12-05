@@ -547,9 +547,9 @@ def test_java_runtime_by_major_or_component(fake: FakeGateway, gateway: ContentG
         str(fake.last.url)
         == f"{BASE_URL}/v1/minecraft/java?platform=mac-os-arm64&component=jre-legacy"
     )
-    with pytest.raises(ValueError, match="either major or component"):
+    with pytest.raises(TypeError, match="either major or component"):
         gateway.java_runtime("linux")  # type: ignore[call-overload]
-    with pytest.raises(ValueError, match="either major or component"):
+    with pytest.raises(TypeError, match="either major or component"):
         gateway.java_runtime("linux", major=21, component="java-runtime-delta")  # type: ignore[call-overload]
 
 

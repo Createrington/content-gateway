@@ -93,8 +93,11 @@ export function asApiError(body: unknown): ApiError | null {
   if (typeof code !== "string" || typeof message !== "string") return null;
   const error: ApiError = { code, message };
   if (typeof body.pool === "string") error.pool = body.pool;
-  if (typeof body.retryAfterMs === "number")
-    error.retryAfterMs = body.retryAfterMs;
+  if (
+    typeof body.retryAfterMs === "number" &&
+    Number.isFinite(body.retryAfterMs)
+  )
+    error.retryAfterMs = Math.ceil(body.retryAfterMs);
   return error;
 }
 

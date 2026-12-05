@@ -253,7 +253,7 @@ class _Gateway:
     @staticmethod
     def _java_runtime_request(platform: str, major: int | None, component: str | None) -> _Request:
         if (major is None) == (component is None):
-            raise ValueError("pass either major or component")
+            raise TypeError("pass either major or component")
         return _Request(
             "GET",
             "/v1/minecraft/java",
