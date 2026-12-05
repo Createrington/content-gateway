@@ -1,0 +1,7 @@
+# Runs a build of this checkout in place of the release image, under a tag of
+# its own so it never stands in for the release's `latest`:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+services:
+  gateway:
+    image: content-gateway:local
+    build: .
