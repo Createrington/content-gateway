@@ -123,7 +123,7 @@ struct Counts {
     held_until_ms: u64,
     told_spent: bool,
     told_share_spent: HashSet<Pool>,
-    days: BTreeMap<String, HashMap<Pool, DayCounts>>,
+    days: BTreeMap<u64, HashMap<Pool, DayCounts>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -164,7 +164,7 @@ impl Budget {
             shares: HashMap::new(),
             clock,
             memory: Arc::default(),
-            redis: redis.map(|store| Arc::new(Shared::new(store, upstream.namespace()))),
+            redis: redis.map(|store| Arc::new(Shared::new(store, upstream))),
             flush: OnceLock::new(),
         }
     }
@@ -173,6 +173,11 @@ impl Budget {
     pub fn keeping_days(mut self, days: u32) -> Self {
         self.history_days = days.max(1);
         self
+    }
+
+    /// The UTC days of daily counts kept.
+    pub fn history_days(&self) -> u32 {
+        self.history_days
     }
 
     /// Lets each pool given spend only its percent of the minute, 1 to 100.
@@ -312,18 +317,10 @@ impl Budget {
         };
         self.write_days_soon();
         let mut held_until_ms = started?;
-        if let Some(redis) = &self.redis {
-            let mut invocation = redis.hold.key(redis.hold_key());
-            invocation.arg(held_until_ms).arg(now);
-            let stored = redis
-                .store
-                .run(|mut connection| async move {
-                    invocation.invoke_async::<u64>(&mut connection).await
-                })
-                .await;
-            if let Some(stored) = stored {
-                held_until_ms = self.lock(now).keep_later_hold(stored);
-            }
+        if let Some(redis) = &self.redis
+            && let Some(stored) = redis.keep_hold(held_until_ms, now).await
+        {
+            held_until_ms = self.lock(now).keep_later_hold(stored);
         }
         let wait_ms = held_until_ms.saturating_sub(now);
         tracing::warn!(
@@ -399,13 +396,13 @@ impl Budget {
 
 impl Counts {
     fn day(&mut self, now: u64, pool: &Pool, history_days: u32) -> &mut DayCounts {
-        let date = utc_date(now);
-        if !self.days.contains_key(&date) {
-            let oldest = utc_date(now.saturating_sub((u64::from(history_days) - 1) * DAY_MS));
+        let today = now / DAY_MS;
+        if !self.days.contains_key(&today) {
+            let oldest = today.saturating_sub(u64::from(history_days) - 1);
             self.days.retain(|kept, _| *kept >= oldest);
         }
         self.days
-            .entry(date)
+            .entry(today)
             .or_default()
             .entry(pool.clone())
             .or_default()

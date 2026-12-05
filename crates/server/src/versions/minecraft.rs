@@ -11,7 +11,7 @@ use super::{
     LIST_FRESH_MS, ListFailure, Lists, Origin,
     loaders::{Loader, supported},
 };
-use crate::{app::AppState, clock::DAY_MS, error::ApiError};
+use crate::{app::AppState, clock::DAY_MS, error::ApiError, keys};
 
 pub(super) const MANIFEST_PATH: &str = "/mc/game/version_manifest_v2.json";
 const DETAILS_FRESH_MS: u64 = DAY_MS;
@@ -42,24 +42,24 @@ pub enum VersionFilter {
 pub struct VersionsQuery {
     /// `release` (the default), `snapshot` (snapshots only) or `all` (every kind, old betas and alphas included).
     #[serde(rename = "type")]
-    pub kind: Option<VersionFilter>,
+    kind: Option<VersionFilter>,
     /// Only the versions this loader has at least one build for.
-    pub loader: Option<Loader>,
+    loader: Option<Loader>,
 }
 
 /// What `GET /v1/minecraft/versions` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct MinecraftVersions {
-    pub latest: Latest,
+    latest: Latest,
     /// Newest first, as Mojang lists them.
-    pub versions: Vec<MinecraftVersion>,
+    versions: Vec<MinecraftVersion>,
 }
 
 /// The newest release and snapshot Mojang names, whatever the filter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Latest {
-    pub release: String,
-    pub snapshot: String,
+    release: String,
+    snapshot: String,
 }
 
 /// One Minecraft version as Mojang's manifest lists it.
@@ -67,25 +67,25 @@ pub struct Latest {
 #[serde(rename_all = "camelCase")]
 pub struct MinecraftVersion {
     /// Such as `1.21.1` or `24w33a`.
-    pub id: String,
+    id: String,
     #[serde(rename = "type")]
-    pub kind: VersionType,
+    kind: VersionType,
     /// ISO 8601.
-    pub release_time: String,
+    release_time: String,
 }
 
 /// What `GET /v1/minecraft/versions/{id}` answers: the version and the Java it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MinecraftVersionDetails {
-    pub id: String,
+    id: String,
     #[serde(rename = "type")]
-    pub kind: VersionType,
-    pub release_time: String,
+    kind: VersionType,
+    release_time: String,
     /// The major version of the Java the version runs on, such as 21, or null when Mojang does not say.
-    pub java_major: Option<u32>,
+    java_major: Option<u32>,
     /// Mojang's runtime for it, such as `java-runtime-delta`, the `component` of `GET /v1/minecraft/java`; null when Mojang does not say.
-    pub java_component: Option<String>,
+    java_component: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,7 +127,12 @@ struct JavaVersion {
 async fn manifest(lists: &Lists) -> Result<Manifest, ListFailure> {
     let url = format!("{}{MANIFEST_PATH}", lists.meta().mojang);
     lists
-        .document("minecraft:manifest", &url, Origin::Mojang, LIST_FRESH_MS)
+        .document(
+            keys::MINECRAFT_MANIFEST,
+            &url,
+            Origin::Mojang,
+            LIST_FRESH_MS,
+        )
         .await
 }
 
@@ -236,7 +241,7 @@ pub async fn minecraft_version(
         );
         return Err(ListFailure::unreadable(Origin::Mojang).into());
     }
-    let key = format!("minecraft:version:{id}");
+    let key = keys::minecraft_version(&id);
     let details: VersionDocument = lists
         .document(&key, &version.url, Origin::Mojang, DETAILS_FRESH_MS)
         .await?;

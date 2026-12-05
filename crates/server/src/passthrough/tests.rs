@@ -189,7 +189,7 @@ async fn concurrent_misses_make_one_call() {
         })
         .collect();
     until("four requests joining the first", || {
-        gateway.state.cache.joined() == 4
+        gateway.state.loads.joined() == 4
     })
     .await;
     gate.open();
@@ -219,13 +219,10 @@ async fn a_call_finishes_and_is_recorded_after_its_caller_is_gone() {
     until("the call to reach CurseForge", || mock.calls() == 1).await;
     caller.abort();
     gate.open();
-    until("the load to finish", || {
-        gateway.state.cache.loads_running() == 0
-    })
-    .await;
+    until("the load to finish", || gateway.state.loads.count() == 0).await;
 
     assert_eq!(mock.calls(), 1);
-    assert_eq!(gateway.state.cache.loads_running(), 0);
+    assert_eq!(gateway.state.loads.count(), 0);
     assert_eq!(
         gateway.state.curseforge_budget.snapshot().await.days[0].pools[0]
             .counts
@@ -265,7 +262,7 @@ async fn no_cache_does_not_join_a_load_that_may_not_ask_curseforge() {
 
     assert_eq!(plain.await.unwrap().header("x-cache"), Some("miss"));
     assert_eq!(forced.await.unwrap().header("x-cache"), Some("miss"));
-    assert_eq!(gateway.state.cache.joined(), 0);
+    assert_eq!(gateway.state.loads.joined(), 0);
 }
 
 #[tokio::test]

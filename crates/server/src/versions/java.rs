@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
 
 use super::{LIST_FRESH_MS, ListFailure, Lists, Origin, version_order};
-use crate::{app::AppState, error::ApiError};
+use crate::{app::AppState, error::ApiError, keys};
 
 pub(super) const JAVA_RUNTIMES_PATH: &str =
     "/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
@@ -20,36 +20,36 @@ const SNAPSHOT_SUFFIX: &str = "-snapshot";
 #[into_params(parameter_in = Query)]
 pub struct JavaQuery {
     /// Mojang's name for the platform: `linux`, `linux-i386`, `mac-os`, `mac-os-arm64`, `windows-x64`, `windows-x86` or `windows-arm64`.
-    pub platform: String,
+    platform: String,
     /// The newest runtime Mojang ships of this Java major, such as 21.
-    pub major: Option<u32>,
+    major: Option<u32>,
     /// The runtime of this name, such as `java-runtime-delta`, as `javaComponent` of a version names it.
-    pub component: Option<String>,
+    component: Option<String>,
 }
 
 /// What `GET /v1/minecraft/java` answers: one Java runtime Mojang ships for a platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct JavaRuntime {
-    pub platform: String,
+    platform: String,
     /// Such as `java-runtime-delta`.
-    pub component: String,
+    pub(super) component: String,
     /// Such as 21.
-    pub major: u32,
+    major: u32,
     /// The Java version Mojang lists, such as `21.0.7` or `8u202`.
-    pub version: String,
+    version: String,
     /// When Mojang released this build of the runtime, ISO 8601, or null when Mojang does not say.
-    pub released: Option<String>,
-    pub manifest: RuntimeManifest,
+    released: Option<String>,
+    manifest: RuntimeManifest,
 }
 
 /// Mojang's manifest of a runtime: every file to download, with its address, SHA-1 and size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct RuntimeManifest {
-    pub url: String,
+    url: String,
     /// The SHA-1 of the manifest itself.
     pub sha1: String,
     /// The size of the manifest in bytes.
-    pub size: u64,
+    size: u64,
 }
 
 pub(super) type RuntimeIndex = BTreeMap<String, Box<RawValue>>;
@@ -170,7 +170,7 @@ pub async fn java_runtime(
     let lists = Lists::new(state);
     let url = format!("{}{JAVA_RUNTIMES_PATH}", lists.meta().mojang);
     let index: RuntimeIndex = lists
-        .document("minecraft:java", &url, Origin::Mojang, LIST_FRESH_MS)
+        .document(keys::MINECRAFT_JAVA, &url, Origin::Mojang, LIST_FRESH_MS)
         .await?;
     let Some(runtime) = pick(&index, &platform, &wanted) else {
         let what = match wanted {

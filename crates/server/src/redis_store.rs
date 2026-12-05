@@ -25,6 +25,12 @@ pub struct RedisStore {
     link: Mutex<Link>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum News {
+    Connected,
+    Back,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Link {
     #[default]
@@ -114,30 +120,36 @@ impl RedisStore {
     }
 
     fn mark_up(&self) {
-        if let Some(news) = self.came_up() {
-            tracing::info!("{news}");
+        match self.came_up() {
+            Some(News::Connected) => tracing::info!("Redis connected"),
+            Some(News::Back) => {
+                tracing::info!("Redis answers again, the budget and the cache use it again");
+            }
+            None => {}
         }
     }
 
-    fn came_up(&self) -> Option<&'static str> {
+    fn came_up(&self) -> Option<News> {
         match std::mem::replace(&mut *self.link(), Link::Up) {
-            Link::Untried => Some("Redis connected"),
-            Link::Down { .. } => Some("Redis answers again, the budget and the cache use it again"),
+            Link::Untried => Some(News::Connected),
+            Link::Down { .. } => Some(News::Back),
             Link::Up => None,
         }
     }
 
     fn mark_down(&self, error: &str) {
-        if let Some(news) = self.went_down() {
-            tracing::warn!(%error, "{news}");
+        if self.went_down() {
+            tracing::warn!(
+                %error,
+                "Redis failed, the budget and the cache use memory until it answers again"
+            );
         }
     }
 
-    fn went_down(&self) -> Option<&'static str> {
+    fn went_down(&self) -> bool {
         let until_ms = self.clock.now_ms() + PAUSE_AFTER_FAILURE_MS;
         let was = std::mem::replace(&mut *self.link(), Link::Down { until_ms });
-        (!matches!(was, Link::Down { .. }))
-            .then_some("Redis failed, the budget and the cache use memory until it answers again")
+        !matches!(was, Link::Down { .. })
     }
 }
 
@@ -206,17 +218,11 @@ mod tests {
     #[tokio::test]
     async fn says_once_when_redis_fails_and_once_when_it_answers_again() {
         let store = store(&TestClock::at(NOV_3_2026_20H));
-        assert_eq!(store.came_up(), Some("Redis connected"));
+        assert_eq!(store.came_up(), Some(News::Connected));
         assert_eq!(store.came_up(), None);
-        assert_eq!(
-            store.went_down(),
-            Some("Redis failed, the budget and the cache use memory until it answers again")
-        );
-        assert_eq!(store.went_down(), None);
-        assert_eq!(
-            store.came_up(),
-            Some("Redis answers again, the budget and the cache use it again")
-        );
+        assert!(store.went_down());
+        assert!(!store.went_down());
+        assert_eq!(store.came_up(), Some(News::Back));
         assert_eq!(store.came_up(), None);
     }
 

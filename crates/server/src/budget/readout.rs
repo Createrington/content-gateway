@@ -7,7 +7,11 @@ use axum::{
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use utoipa::{IntoParams, ToSchema};
 
-use super::{Budget, DayCounts, MinuteCounts, redis::parse_day_field, timestamp, utc_date};
+use super::{
+    Budget, Counts, DayCounts, MinuteCounts,
+    redis::{Stored, parse_day_field},
+    timestamp, utc_date,
+};
 use crate::{
     app::AppState,
     auth::{Caller, Pool},
@@ -58,9 +62,6 @@ pub struct BudgetSnapshot {
 pub struct UpstreamBudget {
     /// Calls the minute allows over all pools.
     pub limit_per_minute: u32,
-    #[serde(skip)]
-    #[schema(ignore)]
-    pub(super) history_days: u32,
     /// Calls admitted this minute.
     pub used: u32,
     /// Calls refused this minute.
@@ -71,9 +72,6 @@ pub struct UpstreamBudget {
     /// Until when the upstream's 429 holds every call off, ISO 8601, or null while no hold is on.
     #[schema(format = DateTime)]
     pub held_until: Option<String>,
-    #[serde(skip)]
-    #[schema(ignore)]
-    pub(super) source: CountSource,
     /// Every pool of every consumer this minute, or only the caller's own when it is not an owner.
     pub pools: Vec<PoolSnapshot>,
     /// The UTC days asked for, today first, with the same pools as `pools`; a day without a single count is left out.
@@ -126,15 +124,23 @@ pub struct DayPoolSnapshot {
 impl Budget {
     #[cfg(test)]
     pub async fn snapshot(&self) -> UpstreamBudget {
+        self.history(DEFAULT_SNAPSHOT_DAYS).await.0
+    }
+
+    #[cfg(test)]
+    pub async fn snapshot_and_source(&self) -> (UpstreamBudget, CountSource) {
         self.history(DEFAULT_SNAPSHOT_DAYS).await
     }
 
-    /// The budget with the last `days` UTC days, today included, at most the days kept.
-    pub async fn history(&self, days: u32) -> UpstreamBudget {
+    /// The budget with the last `days` UTC days, today included, at most the days kept, and where its counts come
+    /// from.
+    pub async fn history(&self, days: u32) -> (UpstreamBudget, CountSource) {
         let now = self.clock.now_ms();
-        let dates: Vec<String> = (0..u64::from(days.clamp(1, self.history_days)))
-            .map(|days_ago| utc_date(now.saturating_sub(days_ago * DAY_MS)))
+        let today = now / DAY_MS;
+        let days: Vec<u64> = (0..u64::from(days.clamp(1, self.history_days)))
+            .map(|days_ago| today.saturating_sub(days_ago))
             .collect();
+        let dates: Vec<String> = days.iter().map(|day| utc_date(day * DAY_MS)).collect();
         let mut flushes = match &self.redis {
             Some(redis) => Some(redis.flushes.lock().await),
             None => None,
@@ -155,8 +161,28 @@ impl Budget {
         if let Some(stored) = &stored {
             state.keep_later_hold(stored.held_until_ms);
         }
+        let (used, withheld, pools) = self.minute_counts(&state, stored.as_ref());
+        let stored_days = stored.as_ref().map(|stored| stored.days.as_slice());
+        let days = self.day_snapshots(&state, &days, &dates, stored_days.unwrap_or_default());
+        let budget = UpstreamBudget {
+            limit_per_minute: self.limit_per_minute,
+            used,
+            withheld,
+            resets_at: iso((now / MINUTE_MS + 1) * MINUTE_MS),
+            held_until: (state.held_until_ms > now).then(|| iso(state.held_until_ms)),
+            pools,
+            days,
+        };
+        (budget, source)
+    }
+
+    fn minute_counts(
+        &self,
+        state: &Counts,
+        stored: Option<&Stored>,
+    ) -> (u32, u32, Vec<PoolSnapshot>) {
         let stored_count = |field: &str| {
-            stored.as_ref().map_or(0, |stored| {
+            stored.map_or(0, |stored| {
                 u32::try_from(stored.minute.get(field).copied().unwrap_or(0)).unwrap_or(u32::MAX)
             })
         };
@@ -179,27 +205,34 @@ impl Budget {
             .collect();
         let used = state.used.max(stored_count("used"));
         let withheld = state.withheld.max(stored_count("withheld"));
+        (used, withheld, pools)
+    }
 
-        let days = dates
-            .iter()
+    fn day_snapshots(
+        &self,
+        state: &Counts,
+        days: &[u64],
+        dates: &[String],
+        stored: &[HashMap<String, u64>],
+    ) -> Vec<DaySnapshot> {
+        days.iter()
+            .zip(dates)
             .enumerate()
-            .filter_map(|(index, date)| {
+            .filter_map(|(index, (day, date))| {
                 let mut counts: HashMap<Pool, DayCounts> = HashMap::new();
-                if let Some(fields) = stored.as_ref().and_then(|stored| stored.days.get(index)) {
-                    for (field, count) in fields {
-                        let known = parse_day_field(field).is_some_and(|(pool, name)| {
-                            counts.entry(pool).or_default().add(name, *count)
-                        });
-                        if !known {
-                            tracing::warn!(
-                                upstream = self.upstream.name(),
-                                %field,
-                                "Redis holds a daily count the gateway does not keep, the readout leaves it out"
-                            );
-                        }
+                for (field, count) in stored.get(index).into_iter().flatten() {
+                    let known = parse_day_field(field).is_some_and(|(pool, name)| {
+                        counts.entry(pool).or_default().add(name, *count)
+                    });
+                    if !known {
+                        tracing::warn!(
+                            upstream = self.upstream.name(),
+                            %field,
+                            "Redis holds a daily count the gateway does not keep, the readout leaves it out"
+                        );
                     }
                 }
-                for (pool, unwritten) in state.days.get(date).into_iter().flatten() {
+                for (pool, unwritten) in state.days.get(day).into_iter().flatten() {
                     counts.entry(pool.clone()).or_default().add_all(*unwritten);
                 }
                 let mut pools: Vec<DayPoolSnapshot> = counts
@@ -217,19 +250,7 @@ impl Budget {
                     pools,
                 })
             })
-            .collect();
-
-        UpstreamBudget {
-            limit_per_minute: self.limit_per_minute,
-            history_days: self.history_days,
-            used,
-            withheld,
-            resets_at: iso((now / MINUTE_MS + 1) * MINUTE_MS),
-            held_until: (state.held_until_ms > now).then(|| iso(state.held_until_ms)),
-            source,
-            pools,
-            days,
-        }
+            .collect()
     }
 }
 
@@ -256,16 +277,16 @@ pub async fn readout(
         Ok(Query(HistoryQuery { days: Some(0) })) | Err(_) => return Err(ApiError::invalid_days()),
         Ok(Query(HistoryQuery { days })) => days.unwrap_or(DEFAULT_SNAPSHOT_DAYS),
     };
-    let mut curseforge = state.curseforge_budget.history(days).await;
-    let mut modrinth = state.modrinth_budget.history(days).await;
+    let (mut curseforge, curseforge_source) = state.curseforge_budget.history(days).await;
+    let (mut modrinth, modrinth_source) = state.modrinth_budget.history(days).await;
     if !caller.owner {
         for budget in [&mut curseforge, &mut modrinth] {
             budget.keep_only(&caller.consumer);
         }
     }
     Ok(Json(BudgetSnapshot {
-        history_days: curseforge.history_days,
-        source: curseforge.source.and(modrinth.source),
+        history_days: state.curseforge_budget.history_days(),
+        source: curseforge_source.and(modrinth_source),
         curseforge,
         modrinth,
     }))

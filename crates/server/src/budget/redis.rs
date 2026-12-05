@@ -10,7 +10,9 @@ use super::{Budget, Counts, DayCounts, Limits, MAX_HISTORY_DAYS, Verdict, utc_da
 use crate::{
     auth::Pool,
     clock::{Clock, DAY_MS, MINUTE_MS},
+    keys,
     redis_store::RedisStore,
+    upstream::Source,
 };
 
 const MINUTE_KEY_TTL_MS: u64 = 2 * MINUTE_MS;
@@ -86,10 +88,10 @@ fn hold_script() -> String {
 }
 
 pub(super) struct Shared {
-    pub(super) store: Arc<RedisStore>,
-    namespace: &'static str,
+    store: Arc<RedisStore>,
+    upstream: Source,
     admit: Script,
-    pub(super) hold: Script,
+    hold: Script,
     flush: Script,
     pub(super) flushes: tokio::sync::Mutex<Flushes>,
 }
@@ -104,7 +106,7 @@ pub(super) struct Flushes {
 
 pub(super) struct Batch {
     pub(super) number: u64,
-    pub(super) counts: Vec<(String, Pool, DayCounts)>,
+    pub(super) counts: Vec<(u64, Pool, DayCounts)>,
 }
 
 pub(super) struct Stored {
@@ -216,10 +218,10 @@ impl Stored {
 }
 
 impl Shared {
-    pub(super) fn new(store: Arc<RedisStore>, namespace: &'static str) -> Self {
+    pub(super) fn new(store: Arc<RedisStore>, upstream: Source) -> Self {
         Self {
             store,
-            namespace,
+            upstream,
             admit: Script::new(&admit_script()),
             hold: Script::new(&hold_script()),
             flush: Script::new(FLUSH_SCRIPT),
@@ -227,32 +229,41 @@ impl Shared {
         }
     }
 
-    fn key(&self, tail: &str) -> String {
-        if self.namespace.is_empty() {
-            self.store.key(&format!("budget:{tail}"))
-        } else {
-            self.store.key(&format!("budget:{}:{tail}", self.namespace))
-        }
+    #[cfg(test)]
+    pub(super) fn store(&self) -> &Arc<RedisStore> {
+        &self.store
     }
 
     fn minute_key(&self, now: u64) -> String {
-        self.key(&format!("minute:{}", now / MINUTE_MS))
+        self.store
+            .key(&keys::budget_minute(self.upstream, now / MINUTE_MS))
     }
 
-    pub(super) fn hold_key(&self) -> String {
-        self.key("held-until")
+    fn hold_key(&self) -> String {
+        self.store.key(&keys::budget_hold(self.upstream))
+    }
+
+    /// Keeps the later of `held_until_ms` and the hold Redis has, and answers that one.
+    pub(super) async fn keep_hold(&self, held_until_ms: u64, now: u64) -> Option<u64> {
+        let mut invocation = self.hold.key(self.hold_key());
+        invocation.arg(held_until_ms).arg(now);
+        self.store
+            .run(|mut connection| async move {
+                invocation.invoke_async::<u64>(&mut connection).await
+            })
+            .await
     }
 
     fn day_key(&self, date: &str) -> String {
-        self.key(&format!("day:{date}"))
+        self.store.key(&keys::budget_day(self.upstream, date))
     }
 
     fn writers_key(&self) -> String {
-        self.key("writers")
+        self.store.key(&keys::budget_writers(self.upstream))
     }
 
     fn flushed_key(&self) -> String {
-        self.key("flushed")
+        self.store.key(&keys::budget_flushed(self.upstream))
     }
 
     async fn run<T, F, Fut>(&self, even_if_paused: bool, operation: F) -> Option<T>
@@ -275,40 +286,21 @@ impl Shared {
         even_if_paused: bool,
     ) -> u64 {
         let mut flushes = self.flushes.lock().await;
-        loop {
-            let (batch, sent_before) = match flushes.pending.take() {
-                Some(batch) => (batch, true),
-                None => {
-                    let counts = unwritten(memory);
-                    if counts.is_empty() {
-                        break;
-                    }
-                    flushes.numbered += 1;
-                    let batch = Batch {
-                        number: flushes.numbered,
-                        counts,
-                    };
-                    (batch, false)
-                }
-            };
+        while let Some((batch, sent_before)) = flushes.next_batch(memory) {
             if self
                 .send(&mut flushes, &batch, even_if_paused)
                 .await
                 .is_none()
             {
                 flushes.pending = Some(batch);
-                return unwritten(memory)
-                    .iter()
-                    .flat_map(|(_, _, counts)| counts.named())
-                    .map(|(_, count)| count)
-                    .sum();
+                return unwritten_count(memory);
             }
-            take_written(memory, batch.counts);
+            forget_written(memory, batch.counts);
             if !sent_before {
                 break;
             }
         }
-        self.trim(&mut flushes, clock.now_ms(), history_days, even_if_paused)
+        self.trim_old_days(&mut flushes, clock.now_ms(), history_days, even_if_paused)
             .await;
         0
     }
@@ -331,11 +323,11 @@ impl Shared {
         };
         let mut invocation = self.flush.key(self.flushed_key());
         invocation.arg(writer).arg(batch.number);
-        let mut day_keys: HashMap<&str, usize> = HashMap::new();
-        for (date, pool, counts) in &batch.counts {
+        let mut day_keys: HashMap<u64, usize> = HashMap::new();
+        for (day, pool, counts) in &batch.counts {
             let next = day_keys.len() + 2;
-            let index = *day_keys.entry(date).or_insert_with(|| {
-                invocation.key(self.day_key(date));
+            let index = *day_keys.entry(*day).or_insert_with(|| {
+                invocation.key(self.day_key(&utc_date(day * DAY_MS)));
                 next
             });
             for (name, count) in counts.named() {
@@ -351,7 +343,13 @@ impl Shared {
         .map(drop)
     }
 
-    async fn trim(&self, flushes: &mut Flushes, now: u64, history_days: u32, even_if_paused: bool) {
+    async fn trim_old_days(
+        &self,
+        flushes: &mut Flushes,
+        now: u64,
+        history_days: u32,
+        even_if_paused: bool,
+    ) {
         let today = now / DAY_MS;
         let reach = match flushes.trimmed_on_day {
             Some(day) if day >= today => return,
@@ -383,28 +381,52 @@ impl Flushes {
 
     pub(super) fn settle(&mut self, flushed: u64, memory: &Mutex<Counts>) {
         if let Some(batch) = self.pending.take_if(|batch| batch.number <= flushed) {
-            take_written(memory, batch.counts);
+            forget_written(memory, batch.counts);
         }
+    }
+
+    fn next_batch(&mut self, memory: &Mutex<Counts>) -> Option<(Batch, bool)> {
+        if let Some(batch) = self.pending.take() {
+            return Some((batch, true));
+        }
+        let counts = unwritten(memory);
+        if counts.is_empty() {
+            return None;
+        }
+        self.numbered += 1;
+        let batch = Batch {
+            number: self.numbered,
+            counts,
+        };
+        Some((batch, false))
     }
 }
 
-fn unwritten(memory: &Mutex<Counts>) -> Vec<(String, Pool, DayCounts)> {
+fn unwritten(memory: &Mutex<Counts>) -> Vec<(u64, Pool, DayCounts)> {
     let state = memory.lock().unwrap_or_else(PoisonError::into_inner);
     state
         .days
         .iter()
-        .flat_map(|(date, pools)| {
+        .flat_map(|(day, pools)| {
             pools
                 .iter()
-                .map(|(pool, counts)| (date.clone(), pool.clone(), *counts))
+                .map(|(pool, counts)| (*day, pool.clone(), *counts))
         })
         .collect()
 }
 
-fn take_written(memory: &Mutex<Counts>, written: Vec<(String, Pool, DayCounts)>) {
+fn unwritten_count(memory: &Mutex<Counts>) -> u64 {
+    unwritten(memory)
+        .iter()
+        .flat_map(|(_, _, counts)| counts.named())
+        .map(|(_, count)| count)
+        .sum()
+}
+
+fn forget_written(memory: &Mutex<Counts>, written: Vec<(u64, Pool, DayCounts)>) {
     let mut state = memory.lock().unwrap_or_else(PoisonError::into_inner);
-    for (date, pool, counts) in written {
-        let Some(pools) = state.days.get_mut(&date) else {
+    for (day, pool, counts) in written {
+        let Some(pools) = state.days.get_mut(&day) else {
             continue;
         };
         if let Some(left) = pools.get_mut(&pool) {
@@ -414,7 +436,7 @@ fn take_written(memory: &Mutex<Counts>, written: Vec<(String, Pool, DayCounts)>)
             }
         }
         if pools.is_empty() {
-            state.days.remove(&date);
+            state.days.remove(&day);
         }
     }
 }

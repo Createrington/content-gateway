@@ -5,9 +5,10 @@ use axum::{
 
 use crate::{
     auth::Pool,
-    cache::{Answer, CacheStatus, LoadFailure},
+    cache::CacheStatus,
     error::ApiError,
-    upstream::Source,
+    load::LoadFailure,
+    upstream::{Answer, Source},
 };
 
 const X_CACHE: HeaderName = HeaderName::from_static("x-cache");

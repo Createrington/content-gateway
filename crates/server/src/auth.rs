@@ -8,7 +8,11 @@ use axum::{
 };
 use subtle::ConstantTimeEq;
 
-use crate::{app::AppState, config::Consumer, error::ApiError};
+use crate::{
+    app::AppState,
+    config::{Consumer, Token},
+    error::ApiError,
+};
 
 const POOL_HEADER: &str = "x-budget-pool";
 
@@ -31,6 +35,16 @@ impl From<&Consumer> for Caller {
                 .collect(),
             owner: consumer.owner,
         }
+    }
+}
+
+impl Caller {
+    /// The caller's pools, in the order configured.
+    pub fn pools(&self) -> impl Iterator<Item = Pool> + '_ {
+        self.pools.iter().map(|name| Pool {
+            consumer: self.consumer.clone(),
+            name: name.clone(),
+        })
     }
 }
 
@@ -65,8 +79,8 @@ pub async fn authenticate(
     next: Next,
 ) -> Response {
     let Some(caller) = bearer(request.headers())
-        .and_then(|token| find_consumer(&state.consumers, token))
-        .map(Caller::from)
+        .and_then(|token| find_caller(&state.callers, token))
+        .cloned()
     else {
         return ApiError::unauthorized().into_response();
     };
@@ -108,11 +122,11 @@ fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
     (scheme.eq_ignore_ascii_case(b"bearer ") && !token.is_empty()).then_some(token)
 }
 
-fn find_consumer<'a>(consumers: &'a [Consumer], token: &[u8]) -> Option<&'a Consumer> {
+fn find_caller<'a>(callers: &'a [(Token, Caller)], token: &[u8]) -> Option<&'a Caller> {
     let mut found = None;
-    for consumer in consumers {
-        if bool::from(consumer.token.as_bytes().ct_eq(token)) {
-            found = Some(consumer);
+    for (known, caller) in callers {
+        if bool::from(known.as_bytes().ct_eq(token)) {
+            found = Some(caller);
         }
     }
     found

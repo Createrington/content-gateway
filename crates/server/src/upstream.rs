@@ -3,12 +3,12 @@ use std::time::Duration;
 use axum::{
     body::Bytes,
     http::{
-        Method,
+        HeaderValue, Method, StatusCode,
         header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
     },
 };
 
-use crate::{cache::Answer, config::ApiKey};
+use crate::config::ApiKey;
 
 const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
 const RATELIMIT_RESET: &str = "x-ratelimit-reset";
@@ -36,20 +36,32 @@ impl Source {
             Self::Modrinth => ".+!()~',@$",
         }
     }
+}
 
-    /// What this source's cache and budget keys start with. CurseForge's have none, as the first release stored them.
-    pub fn namespace(self) -> &'static str {
-        match self {
-            Self::CurseForge => "",
-            Self::Modrinth => "modrinth",
+/// One answer an upstream gave, kept as it came: status, content type and body bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: StatusCode,
+    pub content_type: Option<HeaderValue>,
+    pub body: Bytes,
+}
+
+impl Answer {
+    /// A 404 without a body, as CurseForge and Modrinth answer for something they do not know.
+    pub fn not_found() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            content_type: None,
+            body: Bytes::new(),
         }
     }
 
-    /// A cache key of this source, under its namespace.
-    pub fn key(self, key: &str) -> String {
-        match self.namespace() {
-            "" => key.to_owned(),
-            namespace => format!("{namespace}:{key}"),
+    /// A 200 with a JSON body.
+    pub fn json(body: impl Into<Bytes>) -> Self {
+        Self {
+            status: StatusCode::OK,
+            content_type: Some(HeaderValue::from_static("application/json; charset=utf-8")),
+            body: body.into(),
         }
     }
 }

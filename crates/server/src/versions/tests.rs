@@ -615,7 +615,7 @@ async fn requests_for_a_list_already_being_fetched_wait_for_it() {
         tokio::spawn(async move { get(&router, "/v1/minecraft/versions?type=all").await })
     };
     until("the second request joining it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();
@@ -726,10 +726,7 @@ async fn a_version_route_ends_at_its_deadline_and_the_fetch_is_kept_for_the_next
     assert_eq!(late.json()["code"], "UPSTREAM_TIMEOUT");
 
     gate.open();
-    until("the fetch to finish", || {
-        gateway.state.cache.loads_running() == 0
-    })
-    .await;
+    until("the fetch to finish", || gateway.state.loads.count() == 0).await;
     assert_eq!(get(&gateway.router, uri).await.status, StatusCode::OK);
     assert_eq!(mock.calls(), 2);
 }

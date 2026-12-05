@@ -1,92 +1,39 @@
+mod cdn;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
 };
 
 use axum::{
     Json,
-    body::Bytes,
     extract::{State, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Semaphore;
 use utoipa::ToSchema;
+
+pub use cdn::{CDN_TIMEOUT, CDN_WAIT, CURSEFORGE_CDN, Cdn};
+use cdn::{Candidate, CdnVerdict, cdn_links};
 
 use crate::{
     app::AppState,
     auth::Pool,
     batch::Batch,
     budget::Refusal,
-    cache::{Answer, AnswerCache, Entry, LoadFailure, Outcome, load_key},
-    clock::{HOUR_MS, MINUTE_MS},
     error::ApiError,
     ids::{distinct, sha1_of},
-    load,
+    load::{self, LoadFailure},
     modrinth::VersionFiles,
     passthrough, reply,
     upstream::Source,
 };
 
-pub const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net";
-pub const CDN_TIMEOUT: Duration = Duration::from_secs(10);
-pub const CDN_WAIT: Duration = Duration::from_secs(20);
-const CDN_AT_ONCE: usize = 8;
-const CDN_FOUND_MS: u64 = HOUR_MS;
-const CDN_NOT_FOUND_MS: u64 = 10 * MINUTE_MS;
 const MODRINTH_CDN_HOST: &str = "cdn.modrinth.com";
 const SHA1_ALGO: u8 = 1;
 const MOST_FILES: usize = 1000;
-
-/// The client that checks built addresses on CurseForge's CDN with HEAD requests.
-pub struct Cdn {
-    client: reqwest::Client,
-    base: String,
-    wait: Duration,
-    at_once: Semaphore,
-}
-
-impl Cdn {
-    pub fn new(
-        base: impl Into<String>,
-        user_agent: &str,
-        timeout: Duration,
-        wait: Duration,
-    ) -> reqwest::Result<Self> {
-        Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(timeout)
-                .user_agent(user_agent)
-                .no_gzip()
-                .build()?,
-            base: base.into(),
-            wait,
-            at_once: Semaphore::new(CDN_AT_ONCE),
-        })
-    }
-
-    fn url(&self, file_id: u64, file_name: &str) -> String {
-        format!(
-            "{}/files/{}/{}/{}",
-            self.base,
-            file_id / 1000,
-            file_id % 1000,
-            passthrough::encoded(file_name.as_bytes())
-        )
-    }
-
-    async fn head(&self, url: &str) -> Result<(StatusCode, Option<u64>), reqwest::Error> {
-        let response = self.client.head(url).send().await?;
-        let length = response
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok()?.parse().ok());
-        Ok((response.status(), length))
-    }
-}
 
 /// The body of `POST /v1/resolve`.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -94,12 +41,12 @@ impl Cdn {
 pub struct ResolveRequest {
     /// CurseForge file ids, up to 1000.
     #[schema(example = json!([4567890, 4567891]))]
-    pub file_ids: Vec<u64>,
+    file_ids: Vec<u64>,
     /// Whether a file's built address on CurseForge's CDN may be checked and given when neither CurseForge nor
     /// Modrinth has a link. On unless set to false.
     #[serde(default = "yes")]
     #[schema(default = true)]
-    pub cdn: bool,
+    cdn: bool,
 }
 
 fn yes() -> bool {
@@ -119,27 +66,27 @@ pub enum FileSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedFile {
-    pub file_id: u64,
+    file_id: u64,
     /// Where `url` comes from, or null when no source has the file.
-    pub source: Option<FileSource>,
+    source: Option<FileSource>,
     /// The address to download the file from, or null when no source has it.
-    pub url: Option<String>,
+    url: Option<String>,
     /// The file's SHA-1 as CurseForge lists it, null when CurseForge does not know the file.
     pub sha1: Option<String>,
     /// The file's name as CurseForge lists it, null when CurseForge does not know the file.
-    pub file_name: Option<String>,
+    file_name: Option<String>,
     /// The file's size in bytes as CurseForge lists it, null when CurseForge does not know the file.
-    pub size: Option<u64>,
+    size: Option<u64>,
     /// True when a source could not be asked for the file, so that a null `source` is worth asking again later
     /// rather than remembering.
-    pub retry: bool,
+    retry: bool,
 }
 
 /// What `POST /v1/resolve` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Resolved {
     /// One entry per file id asked for, in the order asked, each id once.
-    pub files: Vec<ResolvedFile>,
+    files: Vec<ResolvedFile>,
 }
 
 #[derive(Deserialize)]
@@ -206,12 +153,6 @@ struct ListedFile {
     download_url: Option<String>,
 }
 
-struct Candidate {
-    file_id: u64,
-    file_name: String,
-    size: u64,
-}
-
 #[derive(Default)]
 struct ModrinthLinks {
     links: HashMap<String, String>,
@@ -227,39 +168,6 @@ impl ModrinthLinks {
         file.sha1
             .as_ref()
             .is_some_and(|sha1| self.unasked.contains(sha1))
-    }
-}
-
-/// What CurseForge's CDN said about a file's built address: there, not there, or not asked in time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CdnVerdict {
-    Found(String),
-    Missing,
-    Unknown,
-}
-
-impl CdnVerdict {
-    fn kept(entry: &Entry) -> Self {
-        if entry.answer.status != StatusCode::OK {
-            return Self::Missing;
-        }
-        String::from_utf8(entry.answer.body.to_vec()).map_or(Self::Missing, Self::Found)
-    }
-
-    fn entry(&self, now_ms: u64) -> Option<Entry> {
-        let (answer, fresh_ms) = match self {
-            Self::Found(url) => (
-                Answer {
-                    status: StatusCode::OK,
-                    content_type: Some(HeaderValue::from_static("text/plain")),
-                    body: Bytes::from(url.clone()),
-                },
-                CDN_FOUND_MS,
-            ),
-            Self::Missing => (Answer::not_found(), CDN_NOT_FOUND_MS),
-            Self::Unknown => return None,
-        };
-        Some(Entry::new(answer, now_ms, fresh_ms))
     }
 }
 
@@ -425,23 +333,18 @@ async fn modrinth_links(
     }
     if let Some(failure) = failed {
         tracing::warn!(
+            upstream = Source::Modrinth.name(),
+            %pool,
             files = modrinth.unasked.len(),
-            %failure,
+            error = %failure,
             "Modrinth could not be asked for some of the files"
         );
     }
     Ok(modrinth)
 }
 
-fn is_cdn_candidate(file: &ListedFile, modrinth: &ModrinthLinks) -> bool {
-    file.download_url.is_none()
-        && modrinth.of(file).is_none()
-        && file.file_name.is_some()
-        && file.size.is_some()
-}
-
 fn cdn_candidate(file_id: u64, file: &ListedFile, modrinth: &ModrinthLinks) -> Option<Candidate> {
-    if !is_cdn_candidate(file, modrinth) {
+    if file.download_url.is_some() || modrinth.of(file).is_some() {
         return None;
     }
     Some(Candidate {
@@ -477,12 +380,10 @@ fn assemble(
             } else if let Some(url) = modrinth.of(file) {
                 (Some((FileSource::Modrinth, url.clone())), false)
             } else {
-                let verdict = match on_cdn {
-                    Some(on_cdn) if is_cdn_candidate(file, modrinth) => {
-                        on_cdn.get(id).cloned().unwrap_or(CdnVerdict::Unknown)
-                    }
-                    _ => CdnVerdict::Missing,
-                };
+                let verdict = on_cdn
+                    .and_then(|on_cdn| on_cdn.get(id))
+                    .cloned()
+                    .unwrap_or(CdnVerdict::Missing);
                 match verdict {
                     CdnVerdict::Found(url) => (Some((FileSource::CurseforgeCdn, url)), false),
                     CdnVerdict::Missing => (None, modrinth.could_have(file)),
@@ -523,114 +424,6 @@ fn modrinth_url(hash: &str, version: &[u8]) -> Option<String> {
 fn is_modrinth_cdn(url: &str) -> bool {
     reqwest::Url::parse(url)
         .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some(MODRINTH_CDN_HOST))
-}
-
-fn cdn_key(file_id: u64, size: u64) -> String {
-    format!("cdn:{file_id}:{size}")
-}
-
-async fn cdn_links(
-    state: &Arc<AppState>,
-    candidates: Vec<Candidate>,
-    forced: bool,
-) -> HashMap<u64, CdnVerdict> {
-    let mut verdicts = HashMap::with_capacity(candidates.len());
-    if candidates.is_empty() {
-        return verdicts;
-    }
-    let keys: Vec<String> = candidates
-        .iter()
-        .map(|file| cdn_key(file.file_id, file.size))
-        .collect();
-    let now = state.clock.now_ms();
-    let kept = state.cache.lookup_many(&keys, now).await;
-    let mut waits = Vec::new();
-    for ((file, key), kept) in candidates.into_iter().zip(keys).zip(kept) {
-        if let Some(entry) = kept.filter(|entry| !forced && entry.is_fresh(now)) {
-            verdicts.insert(file.file_id, CdnVerdict::kept(&entry));
-            continue;
-        }
-        let file_id = file.file_id;
-        let load_key = load_key(key.clone(), forced);
-        let (waiting, finisher) = state.cache.join(&load_key);
-        if let Some(finisher) = finisher {
-            let (state, checked) = (state.clone(), key.clone());
-            let check = async move {
-                let now = state.clock.now_ms();
-                let kept = state
-                    .cache
-                    .get(&key)
-                    .filter(|entry| !forced && entry.is_fresh(now));
-                let outcome = match kept {
-                    Some(entry) => Outcome::not_called(Ok(entry)),
-                    None => {
-                        let _slot = state.cdn.at_once.acquire().await;
-                        let verdict = head(&state, &file).await;
-                        Outcome::called(match verdict.entry(state.clock.now_ms()) {
-                            Some(entry) => {
-                                let entry = Arc::new(entry);
-                                state.cache.insert(&key, entry.clone());
-                                Ok(entry)
-                            }
-                            None => Err(LoadFailure::Lost),
-                        })
-                    }
-                };
-                state.cache.finish(&load_key, finisher, outcome);
-            };
-            load::spawn_load(check, checked, 1);
-        }
-        waits.push((file_id, waiting));
-    }
-    let collect = async {
-        for (file_id, waiting) in waits {
-            let verdict = match AnswerCache::wait(waiting).await {
-                Some(Outcome {
-                    loaded: Ok(entry), ..
-                }) => CdnVerdict::kept(&entry),
-                _ => CdnVerdict::Unknown,
-            };
-            verdicts.insert(file_id, verdict);
-        }
-    };
-    let wait = state.cdn.wait;
-    if tokio::time::timeout(wait, collect).await.is_err() {
-        tracing::warn!(
-            wait_ms = wait.as_millis(),
-            "CurseForge's CDN could not be asked about every file in time"
-        );
-    }
-    verdicts
-}
-
-async fn head(state: &AppState, file: &Candidate) -> CdnVerdict {
-    let file_id = file.file_id;
-    let url = state.cdn.url(file_id, &file.file_name);
-    match state.cdn.head(&url).await {
-        Ok((StatusCode::OK, Some(length))) if length == file.size => CdnVerdict::Found(url),
-        Ok((StatusCode::OK, None)) => {
-            tracing::warn!(file_id, "CurseForge's CDN answered a file without its size");
-            CdnVerdict::Unknown
-        }
-        Ok((StatusCode::OK, Some(length))) => {
-            tracing::warn!(
-                file_id,
-                cdn_bytes = length,
-                api_bytes = file.size,
-                "CurseForge's CDN and API list different sizes for a file"
-            );
-            CdnVerdict::Missing
-        }
-        Ok((StatusCode::FORBIDDEN | StatusCode::NOT_FOUND, _)) => CdnVerdict::Missing,
-        Ok((status, _)) => {
-            tracing::warn!(file_id, %status, "CurseForge's CDN answered a file with an unexpected status");
-            CdnVerdict::Unknown
-        }
-        Err(error) => {
-            tracing::warn!(file_id, %error, "CurseForge's CDN could not be asked about a file");
-            CdnVerdict::Unknown
-        }
-    }
 }
 
 #[cfg(test)]

@@ -13,11 +13,11 @@ use tokio::time::Instant;
 
 use crate::{
     app::AppState,
-    cache::{Answer, Entry, LoadFailure, Outcome},
+    cache::Entry,
     clock::HOUR_MS,
     error::ApiError,
-    load::{self, How},
-    upstream::{self, UpstreamFailure},
+    load::{self, How, LoadFailure, Outcome},
+    upstream::{self, Answer, UpstreamFailure},
 };
 
 pub const MOJANG_META: &str = "https://piston-meta.mojang.com";

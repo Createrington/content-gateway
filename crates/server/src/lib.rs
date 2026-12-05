@@ -9,6 +9,7 @@ mod curseforge;
 mod error;
 mod health;
 mod ids;
+mod keys;
 mod load;
 mod modrinth;
 mod openapi;

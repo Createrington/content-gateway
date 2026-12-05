@@ -92,7 +92,7 @@ async fn admits_calls_up_to_the_limit_across_all_pools() {
             }),
             "{source:?}"
         );
-        assert_eq!(budget.snapshot().await.source, *source);
+        assert_eq!(budget.snapshot_and_source().await.1, *source);
     }
     backends.forget().await;
 }
@@ -490,17 +490,17 @@ async fn answers_fourteen_days_unless_asked_for_more_up_to_the_days_kept() {
     }
     for (source, budget) in &backends.budgets {
         let snapshot = budget.snapshot().await;
-        assert_eq!(snapshot.history_days, 20, "{source:?}");
+        assert_eq!(budget.history_days(), 20, "{source:?}");
         assert_eq!(snapshot.days.len(), 14, "{source:?}");
         assert_eq!(snapshot.days[0].date, "2026-11-28", "{source:?}");
         assert_eq!(snapshot.days[13].date, "2026-11-15", "{source:?}");
 
-        let history = budget.history(90).await;
+        let (history, _) = budget.history(90).await;
         assert_eq!(history.days.len(), 20, "{source:?}");
         assert_eq!(history.days[19].date, "2026-11-09", "{source:?}");
 
-        assert_eq!(budget.history(0).await.days.len(), 1, "{source:?}");
-        assert_eq!(budget.history(3).await.days.len(), 3, "{source:?}");
+        assert_eq!(budget.history(0).await.0.days.len(), 1, "{source:?}");
+        assert_eq!(budget.history(3).await.0.days.len(), 3, "{source:?}");
     }
     backends.forget().await;
 }
@@ -520,8 +520,8 @@ async fn keeps_the_configured_days_in_memory() {
         budget.record(&pool("app", "app"), Some(200), None).await;
         clock.advance(DAY_MS);
     }
-    let history = budget.history(90).await;
-    assert_eq!(history.history_days, 3);
+    let (history, _) = budget.history(90).await;
+    assert_eq!(budget.history_days(), 3);
     let dates: Vec<&str> = history.days.iter().map(|day| day.date.as_str()).collect();
     assert_eq!(dates, ["2026-11-07", "2026-11-06"]);
 }
@@ -536,7 +536,7 @@ async fn the_snapshot_lists_every_configured_pool_and_the_hold() {
             .record(&pool("app", "launcher"), Some(429), Some("30"))
             .await;
 
-        let snapshot = budget.snapshot().await;
+        let (snapshot, counted) = budget.snapshot_and_source().await;
         assert_eq!(snapshot.limit_per_minute, 300);
         assert_eq!(snapshot.used, 2, "{source:?}");
         assert_eq!(snapshot.resets_at, "2026-11-03T20:01:00Z");
@@ -545,7 +545,7 @@ async fn the_snapshot_lists_every_configured_pool_and_the_hold() {
             Some("2026-11-03T20:00:45Z"),
             "{source:?}"
         );
-        assert_eq!(snapshot.source, *source);
+        assert_eq!(counted, *source);
         let pools: Vec<(&str, &str, u32)> = snapshot
             .pools
             .iter()
@@ -591,8 +591,8 @@ async fn redis_keeps_the_minute_the_hold_and_the_days_across_a_restart() {
     drop(before);
 
     let after = open();
-    let snapshot = after.snapshot().await;
-    assert_eq!(snapshot.source, CountSource::Redis);
+    let (snapshot, source) = after.snapshot_and_source().await;
+    assert_eq!(source, CountSource::Redis);
     assert_eq!(snapshot.used, 3);
     assert_eq!(snapshot.pools[0].used, 3);
     assert_eq!(snapshot.held_until.as_deref(), Some("2026-11-03T20:01:00Z"));
@@ -667,8 +667,8 @@ async fn the_exit_write_tries_redis_even_while_it_is_skipped() {
         clock,
         Some(redis.open()),
     );
-    let snapshot = after.snapshot().await;
-    assert_eq!(snapshot.source, CountSource::Redis);
+    let (snapshot, source) = after.snapshot_and_source().await;
+    assert_eq!(source, CountSource::Redis);
     assert_eq!(snapshot.days[0].pools[0].counts.calls, 1);
     redis.forget().await;
 }
@@ -753,7 +753,7 @@ async fn days_past_a_lowered_history_are_deleted_on_the_first_write() {
     let days = day_keys(&store).await;
     assert_eq!(days.len(), 14, "{days:?}");
     assert!(days[0].ends_with("2027-01-09"), "{days:?}");
-    assert_eq!(short.history(90).await.days.len(), 14);
+    assert_eq!(short.history(90).await.0.days.len(), 14);
     redis.forget().await;
 }
 
@@ -806,13 +806,13 @@ async fn a_batch_whose_answer_was_lost_is_not_counted_twice() {
         calls: 1,
         ..DayCounts::default()
     };
-    let today = utc_date(clock.now_ms());
+    let today = clock.now_ms() / DAY_MS;
     {
         let shared = budget.redis.as_ref().unwrap();
         let mut flushes = shared.flushes.lock().await;
         flushes.pending = Some(Batch {
             number: 1,
-            counts: vec![(today.clone(), pool("app", "app"), applied)],
+            counts: vec![(today, pool("app", "app"), applied)],
         });
         budget
             .memory
@@ -986,8 +986,8 @@ async fn a_redis_flap_does_not_let_more_than_the_limit_through() {
             retry_after_ms: 55_000
         })
     );
-    let snapshot = budget.snapshot().await;
-    assert_eq!(snapshot.source, CountSource::Redis);
+    let (snapshot, source) = budget.snapshot_and_source().await;
+    assert_eq!(source, CountSource::Redis);
     let pools: Vec<u32> = snapshot.pools.iter().map(|pool| pool.used).collect();
     assert_eq!((snapshot.used, pools), (5, vec![2, 3, 0]));
     redis.forget().await;
@@ -1009,7 +1009,7 @@ async fn the_readout_after_a_redis_pause_holds_what_memory_counted() {
     };
     let budget = open();
     budget.admit(&pool("app", "app"), 3).await.unwrap();
-    let store = &budget.redis.as_ref().unwrap().store;
+    let store = budget.redis.as_ref().unwrap().store();
     let failed: Option<()> = store
         .run(|_| async { Err(std::io::Error::other("refused").into()) })
         .await;
@@ -1026,8 +1026,8 @@ async fn the_readout_after_a_redis_pause_holds_what_memory_counted() {
             .collect();
         (snapshot.used, snapshot.withheld, pools)
     };
-    let snapshot = budget.snapshot().await;
-    assert_eq!(snapshot.source, CountSource::Redis);
+    let (snapshot, source) = budget.snapshot_and_source().await;
+    assert_eq!(source, CountSource::Redis);
     assert_eq!(minute(&snapshot), (5, 4, vec![(2, 0), (3, 0), (0, 4)]));
 
     assert!(budget.admit(&pool("app", "app"), 1).await.is_err());
@@ -1091,8 +1091,8 @@ async fn falls_back_to_memory_when_redis_does_not_answer() {
     clock.advance(60_000);
     assert_eq!(budget.admit(&pool("app", "app"), 1).await, Ok(()));
 
-    let snapshot = budget.snapshot().await;
-    assert_eq!(snapshot.source, CountSource::Unavailable);
+    let (snapshot, source) = budget.snapshot_and_source().await;
+    assert_eq!(source, CountSource::Unavailable);
     assert_eq!(snapshot.used, 1);
     assert_eq!(
         snapshot.days[0].pools[0].counts,

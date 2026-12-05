@@ -1,3 +1,5 @@
+mod flight;
+
 use std::{collections::HashMap, future::Future, hash::Hash, sync::Arc};
 
 use axum::{
@@ -11,11 +13,12 @@ use crate::{
     app::AppState,
     auth::Pool,
     budget::{Budget, Refusal},
-    cache::{
-        Answer, AnswerCache, CacheStatus, Entry, Finisher, LoadFailure, Outcome, Waiting, load_key,
-    },
-    upstream::{Source, UpstreamFailure},
+    cache::{CacheStatus, Entry},
+    upstream::{Answer, Source, UpstreamFailure},
 };
+
+use flight::{Finisher, Waiting};
+pub use flight::{LoadFailure, Loads, Outcome, load_key, wait};
 
 /// What a request was given, and whether it came from the cache (`hit`), from a call (`miss`) or from an old copy
 /// that stood in for a failure (`stale`).
@@ -35,16 +38,17 @@ impl<T> Given<T> {
     }
 }
 
-struct Won<I> {
-    id: I,
-    key: String,
+/// A load this request started and must finish: the id and key it loads.
+pub struct Won<I> {
+    pub id: I,
+    pub key: String,
     load_key: String,
     finisher: Finisher,
 }
 
 impl<I> Won<I> {
-    fn finish(self, cache: &AnswerCache, outcome: Outcome) {
-        cache.finish(&self.load_key, self.finisher, outcome);
+    pub fn finish(self, loads: &Loads, outcome: Outcome) {
+        loads.finish(&self.load_key, self.finisher, outcome);
     }
 }
 
@@ -63,7 +67,7 @@ impl<I, V> Missing<I, V> {
 
 struct Wait<I, V> {
     missing: Missing<I, V>,
-    waiting: Waiting,
+    waiting: Result<Waiting, LoadFailure>,
     started: bool,
 }
 
@@ -104,6 +108,14 @@ pub fn is_another_request_s_refusal(failure: &LoadFailure) -> bool {
     )
 }
 
+type Values<V> = Vec<Option<Result<V, LoadFailure>>>;
+
+#[derive(Default)]
+struct Tally {
+    stale: bool,
+    called: bool,
+}
+
 async fn many<I, V, R, F, Fut>(
     state: &Arc<AppState>,
     ids: Vec<(I, String)>,
@@ -120,13 +132,70 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let (ids, keys): (Vec<I>, Vec<String>) = ids.into_iter().unzip();
+    let (mut values, mut missing) = plan(state, &ids, keys, how.forced, &read).await;
+    let (mut tally, mut retried) = (Tally::default(), false);
+    while !missing.is_empty() {
+        let refused = match &calls {
+            Some(calls) => {
+                let load_keys = missing.iter().map(|missing| missing.load_key(how.forced));
+                calls.too_large(state.loads.not_loading(load_keys)).await
+            }
+            None => None,
+        };
+        let waits = match refused {
+            Some(refusal) => missing
+                .into_iter()
+                .map(|missing| Wait {
+                    missing,
+                    waiting: Err(LoadFailure::Refused(refusal)),
+                    started: true,
+                })
+                .collect(),
+            None => join(state, missing, how.forced, read.clone(), fetch.clone()),
+        };
+        missing = collect(
+            state,
+            waits,
+            how.deadline,
+            &read,
+            &mut values,
+            &mut tally,
+            retried,
+        )
+        .await;
+        retried = true;
+    }
+
+    let values = ids
+        .into_iter()
+        .zip(values)
+        .map(|(id, value)| (id, value.unwrap_or(Err(LoadFailure::Lost))))
+        .collect();
+    Given {
+        value: values,
+        cache: CacheStatus::of(tally.stale, tally.called),
+        called: tally.called,
+    }
+}
+
+async fn plan<I, V, R>(
+    state: &Arc<AppState>,
+    ids: &[I],
+    keys: Vec<String>,
+    forced: bool,
+    read: &R,
+) -> (Values<V>, Vec<Missing<I, V>>)
+where
+    I: Clone,
+    R: Fn(&Arc<Entry>) -> Option<V>,
+{
     let found = state.cache.lookup_many(&keys, state.clock.now_ms()).await;
     let now = state.clock.now_ms();
-    let mut values: Vec<Option<Result<V, LoadFailure>>> = Vec::with_capacity(ids.len());
+    let mut values = Vec::with_capacity(ids.len());
     let mut missing = Vec::new();
     for (at, ((id, key), found)) in ids.iter().zip(keys).zip(found).enumerate() {
         match found.and_then(|entry| Some((read(&entry)?, entry))) {
-            Some((value, entry)) if !how.forced && entry.is_fresh(now) => {
+            Some((value, entry)) if !forced && entry.is_fresh(now) => {
                 values.push(Some(Ok(value)));
             }
             kept => {
@@ -140,81 +209,10 @@ where
             }
         }
     }
-
-    let (mut stale, mut called, mut tried) = (false, false, false);
-    while !missing.is_empty() {
-        let refused = match &calls {
-            Some(calls) => {
-                let load_keys = missing.iter().map(|missing| missing.load_key(how.forced));
-                calls.too_large(state.cache.not_loading(load_keys)).await
-            }
-            None => None,
-        };
-        let mut failed = Vec::new();
-        if let Some(refusal) = refused {
-            failed.extend(
-                missing
-                    .into_iter()
-                    .map(|missing| (missing, LoadFailure::Refused(refusal), true)),
-            );
-        } else {
-            for wait in start(state, missing, how.forced, read.clone(), fetch.clone()) {
-                let Wait {
-                    missing,
-                    waiting,
-                    started,
-                } = wait;
-                let loaded = match outcome(waiting, how.deadline, &missing.key).await {
-                    Ok(outcome) => {
-                        called |= started && outcome.called;
-                        outcome.loaded
-                    }
-                    Err(failure) => Err(failure),
-                };
-                let value = loaded.and_then(|entry| {
-                    read(&entry).ok_or(LoadFailure::Upstream(UpstreamFailure::Unreadable))
-                });
-                match value {
-                    Ok(value) => values[missing.at] = Some(Ok(value)),
-                    Err(failure) => failed.push((missing, failure, started)),
-                }
-            }
-        }
-
-        missing = Vec::new();
-        let now = state.clock.now_ms();
-        for (unanswered, failure, started) in failed {
-            if !tried && !started && is_another_request_s_refusal(&failure) {
-                missing.push(unanswered);
-                continue;
-            }
-            let kept = unanswered
-                .kept
-                .filter(|(_, entry)| failure.allows_stale() && entry.can_stand_in(now));
-            values[unanswered.at] = Some(match kept {
-                Some((value, _)) => {
-                    stale = true;
-                    Ok(value)
-                }
-                None => Err(failure),
-            });
-        }
-        tried = true;
-    }
-
-    let values = ids
-        .into_iter()
-        .zip(values)
-        .map(|(id, value)| (id, value.unwrap_or(Err(LoadFailure::Lost))))
-        .collect();
-    Given {
-        value: values,
-        cache: CacheStatus::of(stale, called),
-        called,
-    }
+    (values, missing)
 }
 
-fn start<I, V, R, F, Fut>(
+fn join<I, V, R, F, Fut>(
     state: &Arc<AppState>,
     missing: Vec<Missing<I, V>>,
     forced: bool,
@@ -223,38 +221,129 @@ fn start<I, V, R, F, Fut>(
 ) -> Vec<Wait<I, V>>
 where
     I: Clone + Send + 'static,
-    V: 'static,
     R: Fn(&Arc<Entry>) -> Option<V> + Send + 'static,
     F: FnOnce(Vec<Won<I>>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let mut won = Vec::new();
-    let waits = missing
+    let keys = missing
+        .iter()
+        .map(|missing| (missing.id.clone(), missing.key.clone()))
+        .collect();
+    let usable = move |entry: &Arc<Entry>| read(entry).is_some();
+    let joined = join_or_load(state, keys, forced, usable, fetch);
+    missing
         .into_iter()
-        .map(|missing| {
-            let load_key = missing.load_key(forced);
-            let (waiting, finisher) = state.cache.join(&load_key);
+        .zip(joined)
+        .map(|(missing, (waiting, started))| Wait {
+            missing,
+            waiting: Ok(waiting),
+            started,
+        })
+        .collect()
+}
+
+/// Joins the running load of each of `keys`, and starts one detached load of the others: a key whose entry turned
+/// fresh meanwhile and is `usable` is finished from it, and `fetch` gets the rest. Each key's wait comes back in
+/// order, with whether this call started its load.
+pub fn join_or_load<I, U, F, Fut>(
+    state: &Arc<AppState>,
+    keys: Vec<(I, String)>,
+    forced: bool,
+    usable: U,
+    fetch: F,
+) -> Vec<(Waiting, bool)>
+where
+    I: Send + 'static,
+    U: Fn(&Arc<Entry>) -> bool + Send + 'static,
+    F: FnOnce(Vec<Won<I>>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let mut won = Vec::new();
+    let joined = keys
+        .into_iter()
+        .map(|(id, key)| {
+            let load_key = load_key(key.clone(), forced);
+            let (waiting, finisher) = state.loads.join(&load_key);
             let started = finisher.is_some();
             if let Some(finisher) = finisher {
                 won.push(Won {
-                    id: missing.id.clone(),
-                    key: missing.key.clone(),
+                    id,
+                    key,
                     load_key,
                     finisher,
                 });
             }
-            Wait {
-                missing,
-                waiting,
-                started,
-            }
+            (waiting, started)
         })
         .collect();
     if let Some(first) = won.first() {
         let (key, keys) = (first.key.clone(), won.len());
-        spawn_load(run(state.clone(), won, forced, read, fetch), key, keys);
+        spawn_load(run(state.clone(), won, forced, usable, fetch), key, keys);
     }
-    waits
+    joined
+}
+
+async fn collect<I, V, R>(
+    state: &Arc<AppState>,
+    waits: Vec<Wait<I, V>>,
+    deadline: Option<Instant>,
+    read: &R,
+    values: &mut Values<V>,
+    tally: &mut Tally,
+    retried: bool,
+) -> Vec<Missing<I, V>>
+where
+    R: Fn(&Arc<Entry>) -> Option<V>,
+{
+    let mut again = Vec::new();
+    for wait in waits {
+        let Wait {
+            missing,
+            waiting,
+            started,
+        } = wait;
+        let loaded = match waiting {
+            Ok(waiting) => match outcome(waiting, deadline, &missing.key).await {
+                Ok(outcome) => {
+                    tally.called |= started && outcome.called;
+                    outcome.loaded
+                }
+                Err(failure) => Err(failure),
+            },
+            Err(failure) => Err(failure),
+        };
+        let failure = match loaded.and_then(|entry| {
+            read(&entry).ok_or_else(|| {
+                tracing::warn!(
+                    key = %missing.key,
+                    "a load answered something the request cannot read"
+                );
+                LoadFailure::Upstream(UpstreamFailure::Unreadable)
+            })
+        }) {
+            Ok(value) => {
+                values[missing.at] = Some(Ok(value));
+                continue;
+            }
+            Err(failure) => failure,
+        };
+        if !retried && !started && is_another_request_s_refusal(&failure) {
+            again.push(missing);
+            continue;
+        }
+        let now = state.clock.now_ms();
+        let kept = missing
+            .kept
+            .filter(|(_, entry)| failure.allows_stale() && entry.can_stand_in(now));
+        values[missing.at] = Some(match kept {
+            Some((value, _)) => {
+                tally.stale = true;
+                Ok(value)
+            }
+            None => Err(failure),
+        });
+    }
+    again
 }
 
 async fn outcome(
@@ -263,8 +352,8 @@ async fn outcome(
     key: &str,
 ) -> Result<Outcome, LoadFailure> {
     let waited = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, AnswerCache::wait(waiting)).await,
-        None => Ok(AnswerCache::wait(waiting).await),
+        Some(deadline) => tokio::time::timeout_at(deadline, wait(waiting)).await,
+        None => Ok(wait(waiting).await),
     };
     match waited {
         Ok(Some(outcome)) => Ok(outcome),
@@ -279,13 +368,14 @@ async fn outcome(
     }
 }
 
-async fn run<I, V, F, Fut>(
+async fn run<I, U, F, Fut>(
     state: Arc<AppState>,
     won: Vec<Won<I>>,
     forced: bool,
-    read: impl Fn(&Arc<Entry>) -> Option<V>,
+    usable: U,
     fetch: F,
 ) where
+    U: Fn(&Arc<Entry>) -> bool,
     F: FnOnce(Vec<Won<I>>) -> Fut,
     Fut: Future<Output = ()>,
 {
@@ -295,9 +385,9 @@ async fn run<I, V, F, Fut>(
         let kept = state
             .cache
             .get(&load.key)
-            .filter(|entry| !forced && entry.is_fresh(now) && read(entry).is_some());
+            .filter(|entry| !forced && entry.is_fresh(now) && usable(entry));
         match kept {
-            Some(entry) => load.finish(&state.cache, Outcome::not_called(Ok(entry))),
+            Some(entry) => load.finish(&state.loads, Outcome::not_called(Ok(entry))),
             None => missing.push(load),
         }
     }
@@ -327,26 +417,23 @@ where
     let fetch = move |won: Vec<Won<()>>| async move {
         if let Some(load) = won.into_iter().next() {
             let outcome = fetch().await;
-            load.finish(&finishing.cache, outcome);
+            load.finish(&finishing.loads, outcome);
         }
     };
-    let given = many(state, vec![((), key.clone())], how, None, read, fetch).await;
     let Given {
         value,
         cache,
         called,
-    } = given;
-    match value.into_iter().next() {
-        Some((_, value)) => Ok(Given {
-            value: value?,
-            cache,
-            called,
-        }),
-        None => {
-            tracing::warn!(%key, "a load ended without an answer for its own key");
-            Err(LoadFailure::Lost)
-        }
-    }
+    } = many(state, vec![((), key)], how, None, read, fetch).await;
+    let value = value
+        .into_iter()
+        .next()
+        .map_or(Err(LoadFailure::Lost), |(_, value)| value)?;
+    Ok(Given {
+        value,
+        cache,
+        called,
+    })
 }
 
 /// A route kept per id: the ids not kept are asked for `PER_CALL` at a time, and each gets an entry of its own.
@@ -438,7 +525,7 @@ async fn fetch<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, won: Vec<Wo
     if let Err(refusal) = state.budget_of(R::SOURCE).admit(&pool, calls).await {
         for load in won {
             let outcome = Outcome::not_called(Err(LoadFailure::Refused(refusal)));
-            load.finish(&state.cache, outcome);
+            load.finish(&state.loads, outcome);
         }
         return;
     }
@@ -512,7 +599,7 @@ async fn fetch_chunk<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, chunk
             }
             Err(failure) => Err(failure.clone()),
         };
-        load.finish(&state.cache, Outcome::called(loaded));
+        load.finish(&state.loads, Outcome::called(loaded));
     }
 }
 
@@ -553,7 +640,7 @@ mod tests {
             post_json(&gateway.router, "/v1/curseforge/mods", &batch),
             get(&gateway.router, "/v1/curseforge/mods/5"),
         );
-        assert_eq!(gateway.state.cache.joined(), 1);
+        assert_eq!(gateway.state.loads.joined(), 1);
         assert_eq!(refused.json()["code"], "BUDGET_SPENT");
         assert_eq!(joined.status, StatusCode::OK);
         assert_eq!(joined.header("x-cache"), Some("miss"));
@@ -576,7 +663,7 @@ mod tests {
             post_json(&gateway.router, "/v1/curseforge/mods", &batch),
             get(&gateway.router, "/v1/curseforge/mods/5"),
         );
-        assert_eq!(gateway.state.cache.joined(), 0);
+        assert_eq!(gateway.state.loads.joined(), 0);
         assert_eq!(refused.json()["code"], "REQUEST_TOO_LARGE");
         assert_eq!(single.status, StatusCode::OK);
         assert_eq!(mock.calls(), 1);
@@ -590,7 +677,7 @@ mod tests {
         let gateway = gateway(&mock);
         get(&gateway.router, "/v1/curseforge/mods/1").await;
 
-        let (waiting, finisher) = gateway.state.cache.join("mod:1");
+        let (waiting, finisher) = gateway.state.loads.join("mod:1");
         let pool = Pool {
             consumer: "app".into(),
             name: "launcher".into(),
@@ -605,9 +692,10 @@ mod tests {
             let state = gateway.state.clone();
             move |missing| fetch(state, pool, Batch::Mods, missing)
         };
-        run(gateway.state.clone(), won, false, row, fetch).await;
+        let usable = |entry: &Arc<Entry>| row(entry).is_some();
+        run(gateway.state.clone(), won, false, usable, fetch).await;
 
-        let outcome = AnswerCache::wait(waiting).await.unwrap();
+        let outcome = wait(waiting).await.unwrap();
         assert!(!outcome.called);
         assert_eq!(
             outcome.loaded.unwrap().row.clone().unwrap(),

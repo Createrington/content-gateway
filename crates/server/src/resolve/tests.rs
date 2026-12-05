@@ -1,11 +1,11 @@
+use std::time::Duration;
+
 use axum::http::Request;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::*;
-use crate::{
-    app::Timeouts, config::DEFAULT_USER_AGENT, curseforge::TIMEOUT, modrinth, test_support::*,
-};
+use super::{cdn::CDN_AT_ONCE, *};
+use crate::{app::Timeouts, curseforge::TIMEOUT, modrinth, test_support::*};
 
 const JEI_SHA1: &str = "3e1dd9fb5ea2f0dd4ffcc2b1a7d0bb1a1a9d6a8e";
 const SODIUM_SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -272,19 +272,6 @@ async fn a_file_without_a_name_or_size_keeps_its_link_and_skips_the_cdn() {
     assert!(mock.seen().iter().all(|seen| seen.method != "HEAD"));
 }
 
-#[test]
-fn builds_the_cdn_address_like_curseforge_does() {
-    let cdn = Cdn::new(CURSEFORGE_CDN, DEFAULT_USER_AGENT, CDN_TIMEOUT, CDN_WAIT).unwrap();
-    assert_eq!(
-        cdn.url(4567890, "Create-1.20.1 (v0.5.1f)!'*.jar"),
-        "https://mediafilez.forgecdn.net/files/4567/890/Create-1.20.1%20%28v0.5.1f%29%21%27%2A.jar"
-    );
-    assert_eq!(
-        cdn.url(999, "ü.jar"),
-        "https://mediafilez.forgecdn.net/files/0/999/%C3%BC.jar"
-    );
-}
-
 fn only_on_the_cdn(head: Reply) -> impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static {
     let (status, headers) = (head.status, head.headers);
     move |_, seen| match seen.uri.as_str() {
@@ -381,7 +368,7 @@ async fn a_check_of_the_same_file_joins_the_one_running() {
         async move { post_json(&router, "/v1/resolve", r#"{"fileIds":[1003]}"#).await }
     });
     until("the second check to join it", || {
-        gateway.state.cache.joined() == 1
+        gateway.state.loads.joined() == 1
     })
     .await;
     gate.open();
@@ -392,18 +379,6 @@ async fn a_check_of_the_same_file_joins_the_one_running() {
         assert_eq!(file["retry"], false);
     }
     assert_eq!(heads(&mock), 1);
-}
-
-#[test]
-fn a_kept_cdn_verdict_reads_back_as_it_was_given() {
-    for verdict in [
-        CdnVerdict::Found("https://mediafilez.forgecdn.net/files/1/3/a.jar".to_owned()),
-        CdnVerdict::Missing,
-    ] {
-        let entry = verdict.entry(NOV_3_2026_20H).unwrap();
-        assert_eq!(CdnVerdict::kept(&entry), verdict);
-    }
-    assert!(CdnVerdict::Unknown.entry(NOV_3_2026_20H).is_none());
 }
 
 #[tokio::test]
@@ -427,10 +402,7 @@ async fn a_check_outlives_the_request_that_started_it_and_is_kept_for_the_retry(
     assert_eq!(gave_up.json()["files"][0]["retry"], true);
 
     gate.open();
-    until("the check to finish", || {
-        gateway.state.cache.loads_running() == 0
-    })
-    .await;
+    until("the check to finish", || gateway.state.loads.count() == 0).await;
     let retried = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
     let file = &retried.json()["files"][0];
     assert_eq!(file["source"], "curseforge-cdn");
