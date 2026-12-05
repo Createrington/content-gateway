@@ -16,8 +16,10 @@ use crate::{
     cache::{Answer, Entry},
     clock::{DAY_MS, HOUR_MS, MINUTE_MS},
     error::ApiError,
+    ids::{SHA1_LENGTH, distinct, sha1_of},
     load::{self, PerId},
-    passthrough::{self, Freshness, SHA1_LENGTH, fresh, sha1_of},
+    passthrough::{self, Freshness, fresh},
+    reply,
     upstream::Source,
 };
 
@@ -242,11 +244,11 @@ pub async fn version_file(state: Arc<AppState>, pool: Pool, hash: &str, forced: 
     };
     let given = match load::rows(&state, &pool, VersionFiles, vec![hash], forced).await {
         Ok(given) => given,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::Modrinth),
+        Err(failure) => return reply::failed(failure, &pool, Source::Modrinth),
     };
     match given.value.into_iter().next() {
-        Some((_, version)) => passthrough::respond(&Answer::json(version), given.cache),
-        None => passthrough::respond(&Answer::not_found(), given.cache),
+        Some((_, version)) => reply::respond(&Answer::json(version), given.cache),
+        None => reply::respond(&Answer::not_found(), given.cache),
     }
 }
 
@@ -272,13 +274,13 @@ pub async fn version_files(
     else {
         return ApiError::invalid_hash().into_response();
     };
-    let Some(hashes) = load::distinct(hashes, MOST_HASHES) else {
+    let Some(hashes) = distinct(hashes, MOST_HASHES) else {
         return ApiError::invalid_body(&format!("`hashes` may list at most {MOST_HASHES} SHA-1s"))
             .into_response();
     };
     let given = match load::rows(&state, &pool, VersionFiles, hashes, forced).await {
         Ok(given) => given,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::Modrinth),
+        Err(failure) => return reply::failed(failure, &pool, Source::Modrinth),
     };
     let found = given.value;
     let mut body = Vec::with_capacity(
@@ -299,7 +301,7 @@ pub async fn version_files(
         body.extend_from_slice(version);
     }
     body.push(b'}');
-    passthrough::respond(&Answer::json(body), given.cache)
+    reply::respond(&Answer::json(body), given.cache)
 }
 
 #[cfg(test)]

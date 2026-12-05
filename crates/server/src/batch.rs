@@ -14,8 +14,9 @@ use crate::{
     cache::{Answer, Entry},
     clock::{HOUR_MS, MINUTE_MS},
     error::ApiError,
+    ids::distinct,
     load::{self, PerId},
-    passthrough,
+    reply,
     upstream::Source,
 };
 
@@ -217,7 +218,7 @@ pub async fn answer(
     asked: Vec<u64>,
     forced: bool,
 ) -> Response {
-    let Some(ids) = load::distinct(asked.iter().copied(), MOST_IDS) else {
+    let Some(ids) = distinct(asked.iter().copied(), MOST_IDS) else {
         return ApiError::invalid_body(&format!(
             "a list of at most {MOST_IDS} ids under `{}`",
             batch.field()
@@ -226,21 +227,21 @@ pub async fn answer(
     };
     let given = match load::rows(&state, &pool, batch, ids, forced).await {
         Ok(given) => given,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::CurseForge),
+        Err(failure) => return reply::failed(failure, &pool, Source::CurseForge),
     };
     let (rows, cache) = (given.value, given.cache);
     if batch.is_fingerprints() {
-        return passthrough::respond(&Answer::json(fingerprint_answer(&rows, &asked)), cache);
+        return reply::respond(&Answer::json(fingerprint_answer(&rows, &asked)), cache);
     }
     if rows.is_empty() {
-        return passthrough::respond(&Answer::not_found(), cache);
+        return reply::respond(&Answer::not_found(), cache);
     }
     let mut body =
         Vec::with_capacity(rows.iter().map(|(_, row)| row.len() + 1).sum::<usize>() + 11);
     body.extend_from_slice(b"{\"data\":[");
     join(&mut body, rows.iter().map(|(_, row)| row.as_ref()));
     body.extend_from_slice(b"]}");
-    passthrough::respond(&Answer::json(body), cache)
+    reply::respond(&Answer::json(body), cache)
 }
 
 fn join<'a>(body: &mut Vec<u8>, parts: impl Iterator<Item = &'a [u8]>) {

@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    http::{
-        HeaderMap, HeaderName, Method, StatusCode, Uri,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
-    },
+    http::{HeaderMap, Method, StatusCode, Uri, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
 };
 
@@ -13,16 +10,14 @@ use crate::{
     app::AppState,
     auth::Pool,
     batch::{self, Batch},
-    cache::{Answer, AnswerCache, CacheStatus, Entry, LoadFailure, Outcome, load_key},
+    cache::{AnswerCache, CacheStatus, Entry, LoadFailure, Outcome, load_key},
     curseforge::{self, Share},
     error::ApiError,
     load::{self, How, PerId},
     modrinth,
+    reply::{failed, respond},
     upstream::Source,
 };
-
-pub const SHA1_LENGTH: usize = 40;
-const X_CACHE: HeaderName = HeaderName::from_static("x-cache");
 
 /// How long an answer of a route stays fresh, found and (when a 404 is kept) not found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,16 +41,6 @@ fn valid_segment(source: Source, segment: &str) -> bool {
         && segment.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || slug_byte(byte)
         })
-}
-
-/// A lowercase SHA-1, or none when the text is not one.
-pub fn sha1_of(text: &str) -> Option<String> {
-    (text.len() == SHA1_LENGTH && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| text.to_ascii_lowercase())
-}
-
-pub fn is_id(segment: &str) -> bool {
-    !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn cache_key(path: &str, query: Option<&str>) -> String {
@@ -227,11 +212,9 @@ async fn uncached(
         let pool = pool.clone();
         tokio::spawn(async move {
             state
-                .budget_of(source)
-                .admit(&pool, 1)
+                .call(source, &pool, method, &path, query.as_deref(), body)
                 .await
-                .map_err(LoadFailure::Refused)?;
-            send_recorded(&state, source, &pool, method, &path, query.as_deref(), body).await
+                .unwrap_or_else(|refusal| Err(LoadFailure::Refused(refusal)))
         })
     };
     match call.await {
@@ -334,19 +317,20 @@ impl Get {
         {
             return Outcome::not_called(Ok(entry));
         }
-        if let Err(refusal) = state.budget_of(self.source).admit(&self.pool, 1).await {
-            return Outcome::not_called(Err(LoadFailure::Refused(refusal)));
-        }
-        let sent = send_recorded(
-            state,
-            self.source,
-            &self.pool,
-            Method::GET,
-            &self.path,
-            self.query.as_deref(),
-            Bytes::new(),
-        )
-        .await;
+        let sent = state
+            .call(
+                self.source,
+                &self.pool,
+                Method::GET,
+                &self.path,
+                self.query.as_deref(),
+                Bytes::new(),
+            )
+            .await;
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(refusal) => return Outcome::not_called(Err(LoadFailure::Refused(refusal))),
+        };
         let answer = match sent {
             Ok(answer) => answer,
             Err(failure) => return Outcome::called(Err(failure)),
@@ -375,70 +359,6 @@ impl Get {
         };
         state.cache.insert(key, entry.clone());
         Outcome::called(Ok(entry))
-    }
-}
-
-/// Sends one call the budget of `source` already admitted and records it. A 429 comes back as the hold it starts.
-pub async fn send_recorded(
-    state: &AppState,
-    source: Source,
-    pool: &Pool,
-    method: Method,
-    path: &str,
-    query: Option<&str>,
-    body: Bytes,
-) -> Result<Answer, LoadFailure> {
-    let budget = state.budget_of(source);
-    match state
-        .upstream_of(source)
-        .send(method, path, query, body)
-        .await
-    {
-        Ok(sent) => {
-            let hold = budget
-                .record(
-                    pool,
-                    Some(sent.answer.status.as_u16()),
-                    sent.retry_after.as_deref(),
-                )
-                .await;
-            match hold {
-                Some(hold) => Err(LoadFailure::Refused(hold)),
-                None => Ok(sent.answer),
-            }
-        }
-        Err(failure) => {
-            budget.record(pool, None, None).await;
-            Err(LoadFailure::Upstream(failure))
-        }
-    }
-}
-
-pub fn respond(answer: &Answer, cache: CacheStatus) -> Response {
-    let mut response = (answer.status, answer.body.clone()).into_response();
-    let headers = response.headers_mut();
-    match &answer.content_type {
-        Some(content_type) => {
-            headers.insert(CONTENT_TYPE, content_type.clone());
-        }
-        None => {
-            headers.remove(CONTENT_TYPE);
-        }
-    }
-    headers.insert(X_CACHE, cache.header());
-    response
-}
-
-pub fn failed(failure: LoadFailure, pool: &Pool, source: Source) -> Response {
-    match failure {
-        LoadFailure::Answered(answer) => respond(&answer, CacheStatus::Miss),
-        LoadFailure::Refused(refusal) => {
-            ApiError::refused(refusal, &pool.name, source.name()).into_response()
-        }
-        LoadFailure::Upstream(failure) => {
-            ApiError::upstream(failure, source.name()).into_response()
-        }
-        LoadFailure::Lost => ApiError::internal().into_response(),
     }
 }
 

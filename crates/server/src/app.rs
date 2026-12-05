@@ -1,14 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router, middleware,
+    Router,
+    body::Bytes,
+    http::Method,
+    middleware,
     routing::{get, post},
 };
 
 use crate::{
     auth::{self, Pool},
-    budget::{self, Budget},
-    cache::AnswerCache,
+    budget::{self, Budget, Refusal},
+    cache::{Answer, AnswerCache, LoadFailure},
     clock::Clock,
     config::{Config, Consumer},
     curseforge::{self, CURSEFORGE_API},
@@ -48,6 +51,58 @@ impl AppState {
         match source {
             Source::CurseForge => &self.curseforge_budget,
             Source::Modrinth => &self.modrinth_budget,
+        }
+    }
+
+    /// Admits one call of `pool` to `source` and sends it, or the budget's refusal when no call went out.
+    pub async fn call(
+        &self,
+        source: Source,
+        pool: &Pool,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Bytes,
+    ) -> Result<Result<Answer, LoadFailure>, Refusal> {
+        self.budget_of(source).admit(pool, 1).await?;
+        Ok(self
+            .send_recorded(source, pool, method, path, query, body)
+            .await)
+    }
+
+    /// Sends one call the budget of `source` already admitted and records it. A 429 comes back as the hold it starts.
+    pub async fn send_recorded(
+        &self,
+        source: Source,
+        pool: &Pool,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Bytes,
+    ) -> Result<Answer, LoadFailure> {
+        let budget = self.budget_of(source);
+        match self
+            .upstream_of(source)
+            .send(method, path, query, body)
+            .await
+        {
+            Ok(sent) => {
+                let hold = budget
+                    .record(
+                        pool,
+                        Some(sent.answer.status.as_u16()),
+                        sent.retry_after.as_deref(),
+                    )
+                    .await;
+                match hold {
+                    Some(hold) => Err(LoadFailure::Refused(hold)),
+                    None => Ok(sent.answer),
+                }
+            }
+            Err(failure) => {
+                budget.record(pool, None, None).await;
+                Err(LoadFailure::Upstream(failure))
+            }
         }
     }
 

@@ -14,12 +14,16 @@ use crate::{
     clock::{DAY_MS, HOUR_MS, MINUTE_MS},
     error::ApiError,
     load::PerId,
-    passthrough::{self, Freshness, fresh, is_id},
+    passthrough::{self, Freshness, fresh},
     upstream::Source,
 };
 
 pub const CURSEFORGE_API: &str = "https://api.curseforge.com/v1";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_id(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// The cache table of the CurseForge routes.
 pub fn freshness(segments: &[&str]) -> Option<Freshness> {

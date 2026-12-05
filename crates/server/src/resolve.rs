@@ -24,9 +24,10 @@ use crate::{
     cache::{Answer, AnswerCache, Entry, LoadFailure, Outcome, load_key},
     clock::{HOUR_MS, MINUTE_MS},
     error::ApiError,
+    ids::{distinct, sha1_of},
     load,
     modrinth::VersionFiles,
-    passthrough,
+    passthrough, reply,
     upstream::Source,
 };
 
@@ -157,7 +158,7 @@ impl FileRow {
             .flatten()
             .filter_map(|hash| FileHash::deserialize(hash).ok())
             .find(|hash| hash.algo == SHA1_ALGO)
-            .and_then(|hash| passthrough::sha1_of(&hash.value))
+            .and_then(|hash| sha1_of(&hash.value))
     }
 }
 
@@ -309,7 +310,7 @@ pub async fn resolve(
     let ids = asked.file_ids;
     let known = match known_files(&state, &pool, &ids, forced).await {
         Ok(known) => known,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::CurseForge),
+        Err(failure) => return reply::failed(failure, &pool, Source::CurseForge),
     };
     let unlinked: Vec<(u64, &ListedFile)> = ids
         .iter()
@@ -318,7 +319,7 @@ pub async fn resolve(
         .collect();
     let modrinth = match modrinth_links(&state, &pool, &unlinked, forced).await {
         Ok(modrinth) => modrinth,
-        Err(failure) => return passthrough::failed(failure, &pool, Source::Modrinth),
+        Err(failure) => return reply::failed(failure, &pool, Source::Modrinth),
     };
     let on_cdn = if asked.cdn {
         let candidates: Vec<Candidate> = unlinked
@@ -352,7 +353,7 @@ fn requested_ids(body: Result<Json<ResolveRequest>, JsonRejection>) -> Result<As
             "`fileIds` must list at least one file id",
         ));
     }
-    let file_ids = load::distinct(request.file_ids, MOST_FILES).ok_or_else(|| {
+    let file_ids = distinct(request.file_ids, MOST_FILES).ok_or_else(|| {
         ApiError::invalid_body(&format!("`fileIds` may list at most {MOST_FILES} file ids"))
     })?;
     Ok(Asked {
