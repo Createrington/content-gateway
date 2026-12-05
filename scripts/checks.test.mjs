@@ -11,6 +11,7 @@ import {
   rustToolchainProblems,
   versionIn,
 } from "./check-repo.mjs";
+import { scriptFor, shellSteps } from "./lint-composites.mjs";
 
 test("a subject with a listed type and scope, or no scope, passes", () => {
   assert.equal(subjectProblem("fix(server): keep the hold"), null);
@@ -182,4 +183,32 @@ test("a package licence must be the root one, line endings aside", () => {
   });
   assert.match(problem, /^packages\/python-client\/LICENSE differs/);
   assert.deepEqual(rest, []);
+});
+
+test("every run step of a composite becomes a script with its expressions blanked", () => {
+  const action = [
+    "runs:",
+    "  using: composite",
+    "  steps:",
+    "    - uses: actions/cache@v1",
+    "    - name: Install",
+    "      shell: bash",
+    "      run: |",
+    '        echo "${{ inputs.version }}"',
+    "        tar -x",
+    "    - shell: bash",
+    "      run: cargo deny check",
+  ].join("\n");
+  const steps = shellSteps(action);
+  assert.deepEqual(
+    steps.map(({ index, name, shell }) => ({ index, name, shell })),
+    [
+      { index: 1, name: "Install", shell: "bash" },
+      { index: 2, name: "step 3", shell: "bash" },
+    ],
+  );
+  assert.equal(
+    scriptFor("setup", steps[0]),
+    `#!/usr/bin/env bash\n# setup: Install\nset -eo pipefail\necho "${"_".repeat(21)}"\ntar -x\n`,
+  );
 });

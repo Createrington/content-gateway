@@ -94,7 +94,7 @@ jobs:
       - name: Setup Rust
         uses: ./.ci/actions/setup-rust
         with:
-          cache-target: "false"
+          compiles: "false"
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -108,7 +108,7 @@ jobs:
       - name: Setup Rust
         uses: ./.ci/actions/setup-rust
         with:
-          cache-target: "false"
+          compiles: "false"
 
       - name: Rust dependency checks
         uses: ./.ci/actions/rust-deps

@@ -39,7 +39,7 @@ runs:
       env:
         NODE_MAJOR: ${{ inputs.node-version }}
       run: |
-        node -e 'if (process.versions.node.split(".")[0] !== process.env.NODE_MAJOR) { console.error(`Expected Node ${process.env.NODE_MAJOR}, found ${process.version}`); process.exit(1); }'
+        node -e 'if (process.versions.node.split(".")[0] !== process.env.NODE_MAJOR) { console.error("Expected Node " + process.env.NODE_MAJOR + ", found " + process.version); process.exit(1); }'
         ./node_modules/.bin/vitest run
 
     - name: Load the package in Node
