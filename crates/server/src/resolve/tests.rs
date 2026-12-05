@@ -51,7 +51,7 @@ async fn resolve(gateway: &Gateway, body: &str) -> Got {
 
 #[tokio::test]
 async fn takes_curseforge_then_modrinth_then_the_cdn_and_says_when_nothing_has_a_file() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[
@@ -139,7 +139,7 @@ async fn takes_curseforge_then_modrinth_then_the_cdn_and_says_when_nothing_has_a
 
 #[tokio::test]
 async fn the_cdn_is_skipped_when_asked_and_a_wrong_size_is_no_answer() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[
@@ -174,7 +174,7 @@ async fn the_cdn_is_skipped_when_asked_and_a_wrong_size_is_no_answer() {
 
 #[tokio::test]
 async fn a_modrinth_failure_asks_the_cdn_and_marks_the_rest_for_a_retry() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[
@@ -200,7 +200,7 @@ async fn a_modrinth_failure_asks_the_cdn_and_marks_the_rest_for_a_retry() {
 
 #[tokio::test]
 async fn a_curseforge_failure_is_the_passthrough_s_answer() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(500, "{}")).await;
+    let mock = Mock::start(|_, _| reply(500, "{}")).await;
     let failing = gateway(&mock);
     let got = resolve(&failing, r#"{"fileIds":[1003]}"#).await;
     assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -221,7 +221,7 @@ async fn a_curseforge_failure_is_the_passthrough_s_answer() {
 
 #[tokio::test]
 async fn refuses_a_bad_body() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     for body in ["{}", r#"{"fileIds":[]}"#, r#"{"fileIds":["x"]}"#, "nope"] {
         let got = resolve(&gateway, body).await;
@@ -245,7 +245,7 @@ fn the_longest_call_is_the_three_sources_in_a_row() {
 
 #[tokio::test]
 async fn a_file_without_a_name_or_size_keeps_its_link_and_skips_the_cdn() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             json!({ "data": [
@@ -316,7 +316,7 @@ async fn a_curseforge_that_does_not_answer_in_time_is_a_504() {
 
 #[tokio::test]
 async fn a_cdn_error_asks_for_a_retry_and_is_not_kept() {
-    let mock = Mock::start(Duration::ZERO, only_on_the_cdn(cdn_reply(503, "0"))).await;
+    let mock = Mock::start(only_on_the_cdn(cdn_reply(503, "0"))).await;
     let gateway = gateway(&mock);
     for asked in 1..=2 {
         let got = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
@@ -441,7 +441,7 @@ async fn checks_still_running_when_the_cdn_wait_ends_ask_for_a_retry() {
 
 #[tokio::test]
 async fn a_modrinth_link_on_another_host_is_not_given_out() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[file(1003, "create.jar", 30, CREATE_SHA1, None)]),
@@ -467,7 +467,7 @@ async fn a_modrinth_link_on_another_host_is_not_given_out() {
 
 #[tokio::test]
 async fn no_cache_asks_every_source_again() {
-    let mock = Mock::start(Duration::ZERO, only_on_the_cdn(cdn_reply(200, "30"))).await;
+    let mock = Mock::start(only_on_the_cdn(cdn_reply(200, "30"))).await;
     let gateway = gateway(&mock);
     resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
     let kept = resolve(&gateway, r#"{"fileIds":[1003]}"#).await;
@@ -499,7 +499,7 @@ async fn no_cache_asks_every_source_again() {
 
 #[tokio::test]
 async fn an_empty_link_is_no_link() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             files_answer(&[file(1002, "sodium.jar", 20, SODIUM_SHA1, Some(""))]),
@@ -515,7 +515,7 @@ async fn an_empty_link_is_no_link() {
 
 #[tokio::test]
 async fn a_row_with_bad_hashes_keeps_its_link_and_one_that_does_not_read_is_worth_a_retry() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(
             200,
             json!({ "data": [
@@ -559,7 +559,7 @@ fn asking_for(count: u64) -> String {
 
 #[tokio::test]
 async fn a_modrinth_call_that_fails_costs_only_its_own_files_their_answer() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => {
             let asked: Value = serde_json::from_str(&seen.body).unwrap();
             let asked: Vec<u64> = serde_json::from_value(asked["fileIds"].clone()).unwrap();
@@ -594,7 +594,7 @@ async fn a_modrinth_call_that_fails_costs_only_its_own_files_their_answer() {
 
 #[tokio::test]
 async fn files_that_need_more_modrinth_calls_than_a_minute_allows_are_refused() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         "/v1/mods/files" => reply(200, files_answer(&unlinked_files(150))),
         uri => panic!("unexpected {uri}"),
     })
@@ -617,7 +617,7 @@ async fn files_that_need_more_modrinth_calls_than_a_minute_allows_are_refused() 
 
 #[tokio::test]
 async fn a_body_too_large_or_of_another_type_is_told_so() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     let untyped = send(
         &gateway.router,
@@ -653,7 +653,7 @@ async fn a_cdn_answer_without_a_size_asks_for_a_retry_and_is_not_kept() {
             socket.write_all(answer).await.unwrap();
         }
     });
-    let mock = Mock::start(Duration::ZERO, only_on_the_cdn(cdn_reply(200, "30"))).await;
+    let mock = Mock::start(only_on_the_cdn(cdn_reply(200, "30"))).await;
     let addresses = crate::app::Addresses {
         curseforge_cdn: base,
         ..addresses_at(&mock.base)

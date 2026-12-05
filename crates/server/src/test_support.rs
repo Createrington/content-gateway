@@ -79,10 +79,9 @@ impl Gate {
 
 impl Mock {
     pub(crate) async fn start(
-        delay: Duration,
         answer: impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static,
     ) -> Self {
-        Self::serve(delay, None, answer).await
+        Self::serve(None, answer).await
     }
 
     pub(crate) async fn held(
@@ -100,12 +99,11 @@ impl Mock {
             gate: gate.clone(),
             held: Arc::new(held),
         };
-        let mock = Self::serve(Duration::ZERO, Some(hold), answer).await;
+        let mock = Self::serve(Some(hold), answer).await;
         (mock, Gate(gate))
     }
 
     async fn serve(
-        delay: Duration,
         hold: Option<Hold>,
         answer: impl Fn(usize, &Seen) -> Reply + Send + Sync + 'static,
     ) -> Self {
@@ -137,7 +135,6 @@ impl Mock {
                     body: String::from_utf8(body.to_vec()).unwrap(),
                 };
                 recorded.lock().unwrap().push(seen.clone());
-                tokio::time::sleep(delay).await;
                 if let Some(hold) = hold.filter(|hold| (hold.held)(&seen)) {
                     let _closed = hold.gate.acquire().await;
                 }
@@ -170,6 +167,16 @@ impl Mock {
 pub(crate) async fn until(what: &str, condition: impl Fn() -> bool) {
     for _ in 0..5_000 {
         if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("waited 5 s for {what}");
+}
+
+pub(crate) async fn until_async<F: Future<Output = bool>>(what: &str, condition: impl Fn() -> F) {
+    for _ in 0..5_000 {
+        if condition().await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;

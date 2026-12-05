@@ -72,7 +72,7 @@ fn ids(body: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn lists_releases_by_default_snapshots_or_everything_on_request_and_keeps_the_manifest() {
-    let mock = Mock::start(Duration::ZERO, sources).await;
+    let mock = Mock::start(sources).await;
     let gateway = gateway(&mock);
 
     let got = get(&gateway.router, "/v1/minecraft/versions").await;
@@ -105,7 +105,7 @@ async fn lists_releases_by_default_snapshots_or_everything_on_request_and_keeps_
 
 #[tokio::test]
 async fn narrows_the_versions_to_the_ones_a_loader_builds_for() {
-    let mock = Mock::start(Duration::ZERO, sources).await;
+    let mock = Mock::start(sources).await;
     let gateway = gateway(&mock);
 
     let neoforge = get(&gateway.router, "/v1/minecraft/versions?loader=neoforge").await;
@@ -128,7 +128,7 @@ async fn narrows_the_versions_to_the_ones_a_loader_builds_for() {
 
 #[tokio::test]
 async fn a_version_tells_the_java_it_needs_and_is_kept_a_day() {
-    let mock = Mock::start(Duration::ZERO, sources).await;
+    let mock = Mock::start(sources).await;
     let gateway = gateway(&mock);
 
     let got = get(&gateway.router, "/v1/minecraft/versions/1.21.1").await;
@@ -151,7 +151,7 @@ async fn a_version_tells_the_java_it_needs_and_is_kept_a_day() {
 
 #[tokio::test]
 async fn lists_a_loader_s_builds_newest_first_and_narrows_them_to_a_minecraft_version() {
-    let mock = Mock::start(Duration::ZERO, sources).await;
+    let mock = Mock::start(sources).await;
     let gateway = gateway(&mock);
 
     let neoforge = get(&gateway.router, "/v1/minecraft/loaders/neoforge/versions").await;
@@ -212,7 +212,7 @@ async fn lists_a_loader_s_builds_newest_first_and_narrows_them_to_a_minecraft_ve
 
 #[tokio::test]
 async fn a_source_that_fails_answers_the_old_list_or_a_502() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| {
+    let mock = Mock::start(|call, seen| {
         if call >= 2 {
             reply(503, "")
         } else {
@@ -263,7 +263,7 @@ fn maps_neoforge_builds_to_their_minecraft_version() {
 
 #[tokio::test]
 async fn year_based_builds_and_alpha_builds_are_listed_right() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         NEOFORGE_PATH => reply(
             200,
             r#"{"isSnapshot":false,"versions":["21.1.72","26.1.0.1-alpha","26.1.0.12","26.1.1.3"]}"#,
@@ -337,7 +337,7 @@ fn runtimes(_: usize, seen: &Seen) -> Reply {
 
 #[tokio::test]
 async fn a_java_runtime_is_found_by_major_or_component_from_one_kept_list() {
-    let mock = Mock::start(Duration::ZERO, runtimes).await;
+    let mock = Mock::start(runtimes).await;
     let gateway = gateway(&mock);
 
     let got = get(
@@ -396,7 +396,7 @@ async fn a_java_runtime_is_found_by_major_or_component_from_one_kept_list() {
 
 #[tokio::test]
 async fn a_java_runtime_mojang_does_not_ship_or_a_bad_query_is_refused() {
-    let mock = Mock::start(Duration::ZERO, runtimes).await;
+    let mock = Mock::start(runtimes).await;
     let gateway = gateway(&mock);
 
     for missing in [
@@ -427,7 +427,7 @@ async fn a_java_runtime_mojang_does_not_ship_or_a_bad_query_is_refused() {
 
 #[tokio::test]
 async fn a_java_runtime_manifest_is_taken_from_mojang_s_host_only() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| {
+    let mock = Mock::start(|_, seen| {
         let elsewhere = format!("{}.example.net", seen.base);
         reply(
             200,
@@ -474,7 +474,7 @@ fn reads_the_java_major_of_mojang_s_runtime_names() {
 
 #[tokio::test]
 async fn a_version_document_is_read_from_mojang_s_host_only() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|_, seen| match seen.uri.as_str() {
         MANIFEST_PATH => {
             let elsewhere = format!("{}.example.net/v1/packages/x.json", seen.base);
             reply(
@@ -497,7 +497,7 @@ async fn a_version_document_is_read_from_mojang_s_host_only() {
 
 #[tokio::test]
 async fn a_200_the_gateway_cannot_read_is_a_502_and_not_kept() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "not json")).await;
+    let mock = Mock::start(|_, _| reply(200, "not json")).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = get(&gateway.router, "/v1/minecraft/versions").await;
@@ -510,7 +510,7 @@ async fn a_200_the_gateway_cannot_read_is_a_502_and_not_kept() {
 
 #[tokio::test]
 async fn an_unreadable_200_after_a_good_list_answers_the_old_list() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| {
+    let mock = Mock::start(|call, seen| {
         if call == 0 {
             sources(call, seen)
         } else {
@@ -571,7 +571,7 @@ async fn a_kept_copy_that_does_not_read_counts_as_no_copy() {
 
 #[tokio::test]
 async fn a_loader_query_that_does_not_read_is_refused() {
-    let mock = Mock::start(Duration::ZERO, sources).await;
+    let mock = Mock::start(sources).await;
     let gateway = gateway(&mock);
     let got = get(
         &gateway.router,
@@ -629,7 +629,7 @@ async fn requests_for_a_list_already_being_fetched_wait_for_it() {
 
 #[tokio::test]
 async fn a_loader_list_is_answered_old_when_its_source_fails() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| {
+    let mock = Mock::start(|call, seen| {
         if call >= 1 {
             reply(503, "")
         } else {
@@ -649,7 +649,7 @@ async fn a_loader_list_is_answered_old_when_its_source_fails() {
 
 #[tokio::test]
 async fn an_empty_minecraft_version_lists_every_build() {
-    let mock = Mock::start(Duration::ZERO, sources).await;
+    let mock = Mock::start(sources).await;
     let gateway = gateway(&mock);
     let every = get(&gateway.router, "/v1/minecraft/loaders/forge/versions").await;
     let empty = get(
@@ -664,7 +664,7 @@ async fn an_empty_minecraft_version_lists_every_build() {
 
 #[tokio::test]
 async fn neoforge_builds_are_listed_by_version_and_one_that_maps_to_none_is_in_no_narrowed_list() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| match seen.uri.as_str() {
+    let mock = Mock::start(|call, seen| match seen.uri.as_str() {
         NEOFORGE_PATH => reply(
             200,
             r#"{"versions":["0.25w14craftmine.3-beta","20.4.80","odd-1","21.1.72","26.1.0.0-alpha.10+snapshot-6","26.1.0.0-alpha.9+snapshot-6","26.1.0.1","26.1.0.0","26.1.0.1-beta","21.1.73"]}"#,

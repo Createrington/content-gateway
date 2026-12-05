@@ -14,7 +14,7 @@ use crate::{
 
 #[tokio::test]
 async fn passes_an_answer_through_as_it_came() {
-    let mock = Mock::start(Duration::ZERO, |_, _| {
+    let mock = Mock::start(|_, _| {
         reply(
             200,
             r#"{ "data" : [ {"id":1,"name":"JEI"} ], "pagination": {} }"#,
@@ -51,7 +51,7 @@ async fn passes_an_answer_through_as_it_came() {
 
 #[tokio::test]
 async fn a_fresh_answer_comes_from_the_cache_and_counts_as_a_hit() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let mock = Mock::start(|_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
     let gateway = gateway(&mock);
 
     assert_eq!(
@@ -73,7 +73,7 @@ async fn a_fresh_answer_comes_from_the_cache_and_counts_as_a_hit() {
 
 #[tokio::test]
 async fn a_head_is_answered_like_a_get_from_the_cache() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let mock = Mock::start(|_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
     let gateway = gateway(&mock);
     get(&gateway.router, "/v1/curseforge/mods/1").await;
 
@@ -88,7 +88,7 @@ async fn a_head_is_answered_like_a_get_from_the_cache() {
 
 #[tokio::test]
 async fn the_order_of_query_parameters_does_not_matter_to_the_cache() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     get(
         &gateway.router,
@@ -140,7 +140,7 @@ fn different_queries_have_different_keys() {
 
 #[tokio::test]
 async fn a_search_encoded_another_way_is_a_hit_and_goes_out_as_sent() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     let sent = "/mods/search?searchFilter=a%20b%7E*&gameId=432";
     get(&gateway.router, &format!("/v1/curseforge{sent}")).await;
@@ -156,10 +156,7 @@ async fn a_search_encoded_another_way_is_a_hit_and_goes_out_as_sent() {
 
 #[tokio::test]
 async fn no_cache_asks_curseforge_again_and_keeps_the_new_answer() {
-    let mock = Mock::start(Duration::ZERO, |call, _| {
-        reply(200, format!("{{\"call\":{call}}}"))
-    })
-    .await;
+    let mock = Mock::start(|call, _| reply(200, format!("{{\"call\":{call}}}"))).await;
     let gateway = gateway(&mock);
     get(&gateway.router, "/v1/curseforge/mods/1/files").await;
 
@@ -267,7 +264,7 @@ async fn no_cache_does_not_join_a_load_that_may_not_ask_curseforge() {
 
 #[tokio::test]
 async fn a_429_holds_every_route_off() {
-    let mock = Mock::start(Duration::ZERO, |_, _| Reply {
+    let mock = Mock::start(|_, _| Reply {
         status: 429,
         headers: vec![("retry-after", "30")],
         body: String::new(),
@@ -294,7 +291,7 @@ async fn a_429_holds_every_route_off() {
 
 #[tokio::test]
 async fn a_stale_answer_is_served_when_curseforge_fails() {
-    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+    let mock = Mock::start(|call, _| match call {
         0 => reply(200, r#"{"data":"old"}"#),
         _ => reply(502, "bad gateway"),
     })
@@ -321,7 +318,7 @@ async fn a_stale_answer_is_served_when_curseforge_fails() {
 
 #[tokio::test]
 async fn a_404_is_not_served_stale_when_curseforge_fails() {
-    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+    let mock = Mock::start(|call, _| match call {
         0 => reply(404, ""),
         _ => reply(503, "down"),
     })
@@ -338,7 +335,7 @@ async fn a_404_is_not_served_stale_when_curseforge_fails() {
 
 #[tokio::test]
 async fn a_stale_answer_is_served_when_the_budget_refuses() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway_with(
         &mock,
         GatewayWith {
@@ -363,7 +360,7 @@ async fn a_stale_answer_is_served_when_the_budget_refuses() {
 
 #[tokio::test]
 async fn a_4xx_on_refresh_is_passed_on_instead_of_the_old_answer() {
-    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+    let mock = Mock::start(|call, _| match call {
         0 => reply(200, r#"{"data":"old"}"#),
         _ => reply(403, r#"{"error":"forbidden"}"#),
     })
@@ -383,7 +380,7 @@ async fn a_4xx_on_refresh_is_passed_on_instead_of_the_old_answer() {
 
 #[tokio::test]
 async fn a_404_on_a_route_without_a_not_found_time_asks_again() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(404, "")).await;
+    let mock = Mock::start(|_, _| reply(404, "")).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = get(&gateway.router, "/v1/curseforge/mods/1/files").await;
@@ -397,7 +394,7 @@ async fn a_404_on_a_route_without_a_not_found_time_asks_again() {
 
 #[tokio::test]
 async fn a_redis_that_is_down_leaves_the_cache_and_the_budget_to_memory() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+    let mock = Mock::start(|_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
     let gateway = gateway_with(
         &mock,
         GatewayWith {
@@ -422,7 +419,7 @@ async fn a_redis_that_is_down_leaves_the_cache_and_the_budget_to_memory() {
 
 #[tokio::test]
 async fn an_error_answer_is_passed_on_and_not_kept() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(500, r#"{"error":"boom"}"#)).await;
+    let mock = Mock::start(|_, _| reply(500, r#"{"error":"boom"}"#)).await;
     let gateway = gateway(&mock);
     let first = get(&gateway.router, "/v1/curseforge/mods/1").await;
     assert_eq!(
@@ -438,7 +435,7 @@ async fn an_error_answer_is_passed_on_and_not_kept() {
 
 #[tokio::test]
 async fn a_post_that_is_not_a_plain_batch_goes_through_with_its_body() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":[]}"#)).await;
+    let mock = Mock::start(|_, _| reply(200, r#"{"data":[]}"#)).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = send(
@@ -460,7 +457,7 @@ async fn a_post_that_is_not_a_plain_batch_goes_through_with_its_body() {
 
 #[tokio::test]
 async fn a_route_outside_the_cache_table_is_counted_but_not_kept() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     get(&gateway.router, "/v1/curseforge/games").await;
     get(&gateway.router, "/v1/curseforge/games").await;
@@ -470,7 +467,7 @@ async fn a_route_outside_the_cache_table_is_counted_but_not_kept() {
 
 #[tokio::test]
 async fn refuses_a_path_that_could_leave_the_v1_api() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     for uri in [
         "/v1/curseforge/..%2Fv2%2Fmods",
@@ -511,7 +508,7 @@ async fn a_curseforge_that_does_not_answer_in_time_is_a_504() {
 
 #[tokio::test]
 async fn needs_a_token() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     let got = call(
         &gateway.router,
@@ -535,10 +532,7 @@ async fn a_curseforge_that_cannot_be_reached_is_a_502() {
 
 #[tokio::test]
 async fn an_answer_larger_than_the_gateway_keeps_is_a_502_and_not_kept() {
-    let mock = Mock::start(Duration::ZERO, |_, _| {
-        reply(200, "x".repeat(32 * 1024 * 1024 + 1))
-    })
-    .await;
+    let mock = Mock::start(|_, _| reply(200, "x".repeat(32 * 1024 * 1024 + 1))).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = get(&gateway.router, "/v1/curseforge/mods/1").await;
@@ -550,7 +544,7 @@ async fn an_answer_larger_than_the_gateway_keeps_is_a_502_and_not_kept() {
 
 async fn redirecting_to(elsewhere: &Mock) -> Mock {
     let location: &'static str = format!("{}/elsewhere", elsewhere.base).leak();
-    Mock::start(Duration::ZERO, move |_, _| Reply {
+    Mock::start(move |_, _| Reply {
         status: 302,
         headers: vec![("content-type", "text/plain"), ("location", location)],
         body: "moved".to_owned(),
@@ -560,7 +554,7 @@ async fn redirecting_to(elsewhere: &Mock) -> Mock {
 
 #[tokio::test]
 async fn a_redirect_is_passed_back_and_the_key_stays_with_curseforge() {
-    let elsewhere = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":[]}"#)).await;
+    let elsewhere = Mock::start(|_, _| reply(200, r#"{"data":[]}"#)).await;
     let mock = redirecting_to(&elsewhere).await;
     let gateway = gateway(&mock);
 
@@ -580,7 +574,7 @@ async fn a_redirect_is_passed_back_and_the_key_stays_with_curseforge() {
 
 #[tokio::test]
 async fn a_version_list_that_redirects_is_not_followed() {
-    let elsewhere = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let elsewhere = Mock::start(|_, _| reply(200, "{}")).await;
     let mock = redirecting_to(&elsewhere).await;
     let gateway = gateway(&mock);
 

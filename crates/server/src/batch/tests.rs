@@ -1,4 +1,4 @@
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
 use axum::http::Request;
 
@@ -72,7 +72,7 @@ fn many(count: u64) -> String {
 
 #[tokio::test]
 async fn asks_for_each_id_once_and_answers_in_the_order_asked() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     let got = post_json(
         &gateway.router,
@@ -95,7 +95,7 @@ async fn asks_for_each_id_once_and_answers_in_the_order_asked() {
 
 #[tokio::test]
 async fn kept_rows_answer_later_batches_and_the_single_route() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     post_json(
         &gateway.router,
@@ -135,7 +135,7 @@ async fn kept_rows_answer_later_batches_and_the_single_route() {
 
 #[tokio::test]
 async fn only_the_ids_not_kept_are_asked_for() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     get(&gateway.router, "/v1/curseforge/mods/1").await;
     let got = post_json(
@@ -153,7 +153,7 @@ async fn only_the_ids_not_kept_are_asked_for() {
 
 #[tokio::test]
 async fn a_404_from_the_single_route_answers_a_later_batch_without_the_id() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     let single = get(&gateway.router, "/v1/curseforge/mods/1000").await;
     assert_eq!(single.status, StatusCode::NOT_FOUND);
@@ -171,7 +171,7 @@ async fn a_404_from_the_single_route_answers_a_later_batch_without_the_id() {
 
 #[tokio::test]
 async fn counts_one_call_per_hundred_ids_asked_for() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     let got = post_json(&gateway.router, "/v1/curseforge/mods", &many(250)).await;
     assert_eq!(got.status, StatusCode::OK);
@@ -191,7 +191,7 @@ async fn counts_one_call_per_hundred_ids_asked_for() {
 
 #[tokio::test]
 async fn more_than_a_thousand_different_ids_are_refused_before_any_call() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     let got = post_json(&gateway.router, "/v1/curseforge/mods", &many(1001)).await;
     assert_eq!(got.status, StatusCode::BAD_REQUEST);
@@ -225,7 +225,7 @@ async fn more_than_a_thousand_different_ids_are_refused_before_any_call() {
 
 #[tokio::test]
 async fn a_batch_larger_than_a_minute_allows_is_refused_whole() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway_with(
         &mock,
         GatewayWith {
@@ -241,7 +241,7 @@ async fn a_batch_larger_than_a_minute_allows_is_refused_whole() {
 
 #[tokio::test]
 async fn a_batch_of_unknown_ids_is_a_kept_404_without_a_body() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     for cache in ["miss", "hit"] {
         let got = post_json(
@@ -261,7 +261,7 @@ async fn a_batch_of_unknown_ids_is_a_kept_404_without_a_body() {
 
 #[tokio::test]
 async fn a_kept_file_answers_the_single_route_only_under_its_own_project() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     post_json(
         &gateway.router,
@@ -283,7 +283,7 @@ async fn a_kept_file_answers_the_single_route_only_under_its_own_project() {
 
 #[tokio::test]
 async fn a_file_from_the_single_route_answers_a_later_batch() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     get(&gateway.router, "/v1/curseforge/mods/5/files/50").await;
     let got = post_json(
@@ -299,7 +299,7 @@ async fn a_file_from_the_single_route_answers_a_later_batch() {
 
 #[tokio::test]
 async fn a_file_kept_by_a_batch_stands_in_for_its_single_route() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| {
+    let mock = Mock::start(|call, seen| {
         if call == 0 {
             curseforge(call, seen)
         } else {
@@ -382,7 +382,7 @@ async fn a_single_file_that_joined_a_failing_batch_does_not_wait_for_a_second_ca
 
 #[tokio::test]
 async fn a_single_file_that_joined_a_refused_batch_makes_its_own_call() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway_with(
         &mock,
         GatewayWith {
@@ -405,7 +405,7 @@ async fn a_single_file_that_joined_a_refused_batch_makes_its_own_call() {
 
 #[tokio::test]
 async fn a_404_under_another_project_leaves_the_shared_file_alone() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     let other = get(&gateway.router, "/v1/curseforge/mods/6/files/50").await;
     assert_eq!(other.status, StatusCode::NOT_FOUND);
@@ -425,7 +425,7 @@ async fn a_404_under_another_project_leaves_the_shared_file_alone() {
 
 #[tokio::test]
 async fn a_file_from_the_single_route_is_kept_once() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     let uri = "/v1/curseforge/mods/5/files/50";
     get(&gateway.router, uri).await;
@@ -477,7 +477,7 @@ async fn a_batch_joins_a_single_lookup_already_running() {
 
 #[tokio::test]
 async fn kept_rows_answer_stale_when_curseforge_fails() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| match call {
+    let mock = Mock::start(|call, seen| match call {
         0 => curseforge(call, seen),
         _ => reply(503, "unavailable"),
     })
@@ -521,7 +521,7 @@ async fn kept_rows_answer_stale_when_curseforge_fails() {
 
 #[tokio::test]
 async fn no_cache_asks_for_every_id_again() {
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
     let gateway = gateway(&mock);
     post_json(
         &gateway.router,
@@ -622,7 +622,7 @@ fn fingerprint_api(_: usize, seen: &Seen) -> Reply {
 
 #[tokio::test]
 async fn rebuilds_a_fingerprint_answer_from_what_each_fingerprint_matched() {
-    let mock = Mock::start(Duration::ZERO, fingerprint_api).await;
+    let mock = Mock::start(fingerprint_api).await;
     let gateway = gateway(&mock);
     let got = post_json(
         &gateway.router,
@@ -641,7 +641,7 @@ async fn rebuilds_a_fingerprint_answer_from_what_each_fingerprint_matched() {
 
 #[tokio::test]
 async fn kept_fingerprints_answer_later_lookups_in_any_order() {
-    let mock = Mock::start(Duration::ZERO, fingerprint_api).await;
+    let mock = Mock::start(fingerprint_api).await;
     let gateway = gateway(&mock);
     post_json(
         &gateway.router,
@@ -670,7 +670,7 @@ async fn kept_fingerprints_answer_later_lookups_in_any_order() {
 
 #[tokio::test]
 async fn fingerprints_curseforge_knows_none_of_are_an_answer_not_a_404() {
-    let mock = Mock::start(Duration::ZERO, fingerprint_api).await;
+    let mock = Mock::start(fingerprint_api).await;
     let gateway = gateway(&mock);
     for cache in ["miss", "hit"] {
         let got = post_json(
@@ -690,7 +690,7 @@ async fn fingerprints_curseforge_knows_none_of_are_an_answer_not_a_404() {
 
 #[tokio::test]
 async fn the_route_without_a_game_keeps_its_own_fingerprints() {
-    let mock = Mock::start(Duration::ZERO, fingerprint_api).await;
+    let mock = Mock::start(fingerprint_api).await;
     let gateway = gateway(&mock);
     post_json(
         &gateway.router,
@@ -718,7 +718,7 @@ async fn the_route_without_a_game_keeps_its_own_fingerprints() {
 
 #[tokio::test]
 async fn another_game_passes_through() {
-    let mock = Mock::start(Duration::ZERO, fingerprint_api).await;
+    let mock = Mock::start(fingerprint_api).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         post_json(
@@ -733,7 +733,7 @@ async fn another_game_passes_through() {
 
 #[tokio::test]
 async fn an_answer_with_partial_matches_is_not_split() {
-    let mock = Mock::start(Duration::ZERO, |_, _| {
+    let mock = Mock::start(|_, _| {
         reply(
             200,
             r#"{"data":{"isCacheBuilt":true,"exactMatches":[],"exactFingerprints":[],"partialMatches":[{"id":1}],"partialMatchFingerprints":{"1":[2]},"installedFingerprints":[2],"unmatchedFingerprints":null}}"#,
@@ -753,7 +753,7 @@ async fn an_answer_with_partial_matches_is_not_split() {
 
 #[tokio::test]
 async fn reads_curseforge_lists_in_any_spacing() {
-    let mock = Mock::start(Duration::ZERO, |_, _| {
+    let mock = Mock::start(|_, _| {
         reply(
             200,
             "{ \"data\" : { \"isCacheBuilt\" : true, \"exactMatches\" : [ ], \"partialMatches\" : [ ],\n  \"partialMatchFingerprints\" : { }, \"unmatchedFingerprints\" : null } }",
@@ -777,7 +777,7 @@ async fn an_answer_whose_cache_is_not_built_or_that_lists_unmatched_ones_is_not_
         r#"{"data":{"isCacheBuilt":false,"exactMatches":[],"partialMatches":[],"partialMatchFingerprints":{},"unmatchedFingerprints":null}}"#,
         r#"{"data":{"isCacheBuilt":true,"exactMatches":[],"partialMatches":[],"partialMatchFingerprints":{},"unmatchedFingerprints":[2]}}"#,
     ] {
-        let mock = Mock::start(Duration::ZERO, move |_, _| reply(200, lists)).await;
+        let mock = Mock::start(move |_, _| reply(200, lists)).await;
         let gateway = gateway(&mock);
         let got = post_json(
             &gateway.router,
@@ -792,7 +792,7 @@ async fn an_answer_whose_cache_is_not_built_or_that_lists_unmatched_ones_is_not_
 
 #[tokio::test]
 async fn kept_fingerprints_answer_stale_when_curseforge_fails() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| match call {
+    let mock = Mock::start(|call, seen| match call {
         0 => fingerprint_api(call, seen),
         _ => reply(500, "boom"),
     })
@@ -827,7 +827,7 @@ async fn answers_kept_in_redis_are_hits_after_a_restart() {
         redis: Some(redis.open()),
         ..GatewayWith::default()
     };
-    let mock = Mock::start(Duration::ZERO, curseforge).await;
+    let mock = Mock::start(curseforge).await;
 
     let before = gateway_with(&mock, on_redis());
     get(&before.router, "/v1/curseforge/mods/1").await;
@@ -844,21 +844,22 @@ async fn answers_kept_in_redis_are_hits_after_a_restart() {
         .iter()
         .map(|key| store.key(&format!("cache:{key}")))
         .collect();
-    for _ in 0..100 {
-        let keys = written.clone();
-        let found = store
-            .run(|mut connection| async move {
-                redis::cmd("EXISTS")
-                    .arg(keys)
-                    .query_async::<usize>(&mut connection)
-                    .await
-            })
-            .await;
-        if found == Some(written.len()) {
-            break;
+    let count = written.len();
+    until_async("the entries in Redis", || {
+        let (store, keys) = (&store, written.clone());
+        async move {
+            store
+                .run(|mut connection| async move {
+                    redis::cmd("EXISTS")
+                        .arg(keys)
+                        .query_async::<usize>(&mut connection)
+                        .await
+                })
+                .await
+                == Some(count)
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await;
     let calls = mock.calls();
 
     let after = gateway_with(&mock, on_redis());

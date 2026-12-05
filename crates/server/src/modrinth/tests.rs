@@ -14,10 +14,8 @@ fn version(hash: &str, name: &str) -> String {
 
 #[tokio::test]
 async fn looks_a_hash_up_once_and_keeps_the_version() {
-    let mock = Mock::start(Duration::ZERO, |_, _| {
-        reply(200, format!(r#"{{"{JEI}":{}}}"#, version(JEI, "jei.jar")))
-    })
-    .await;
+    let mock =
+        Mock::start(|_, _| reply(200, format!(r#"{{"{JEI}":{}}}"#, version(JEI, "jei.jar")))).await;
     let gateway = gateway(&mock);
 
     let got = get(&gateway.router, &format!("/v1/modrinth/version_file/{JEI}")).await;
@@ -53,7 +51,7 @@ async fn looks_a_hash_up_once_and_keeps_the_version() {
 
 #[tokio::test]
 async fn a_hash_modrinth_does_not_know_answers_404_and_is_kept_ten_minutes() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
 
     let got = get(&gateway.router, &format!("/v1/modrinth/version_file/{JEI}")).await;
@@ -69,7 +67,7 @@ async fn a_hash_modrinth_does_not_know_answers_404_and_is_kept_ten_minutes() {
 
 #[tokio::test]
 async fn version_files_asks_only_for_the_hashes_not_kept_and_joins_the_rows() {
-    let mock = Mock::start(Duration::ZERO, |_, seen| {
+    let mock = Mock::start(|_, seen| {
         let asked: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
         let mut body = String::from("{");
         for hash in asked["hashes"].as_array().unwrap() {
@@ -121,7 +119,7 @@ async fn version_files_asks_only_for_the_hashes_not_kept_and_joins_the_rows() {
 
 #[tokio::test]
 async fn refuses_a_bad_hash_or_body() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
 
     let got = get(&gateway.router, "/v1/modrinth/version_file/not-a-hash").await;
@@ -163,7 +161,7 @@ fn each_version_of_a_batch_keeps_its_own_bytes_only() {
 
 #[tokio::test]
 async fn a_404_is_not_given_stale_when_modrinth_fails() {
-    let mock = Mock::start(Duration::ZERO, |call, _| match call {
+    let mock = Mock::start(|call, _| match call {
         0 => reply(200, "{}"),
         _ => reply(500, "down"),
     })
@@ -182,7 +180,7 @@ async fn a_404_is_not_given_stale_when_modrinth_fails() {
 
 #[tokio::test]
 async fn a_failure_passes_through_and_a_kept_answer_is_given_stale() {
-    let mock = Mock::start(Duration::ZERO, |call, _| {
+    let mock = Mock::start(|call, _| {
         if call == 0 {
             reply(200, format!(r#"{{"{JEI}":{}}}"#, version(JEI, "jei.jar")))
         } else {
@@ -237,7 +235,7 @@ async fn a_modrinth_that_does_not_answer_in_time_is_a_504() {
 
 #[tokio::test]
 async fn a_search_passes_through_with_the_query_and_stays_fresh_five_minutes() {
-    let mock = Mock::start(Duration::ZERO, |_, _| {
+    let mock = Mock::start(|_, _| {
         reply(
             200,
             r#"{"hits":[{"project_id":"AANobbMI","slug":"sodium"}],"total_hits":1}"#,
@@ -279,7 +277,7 @@ async fn a_search_passes_through_with_the_query_and_stays_fresh_five_minutes() {
 
 #[tokio::test]
 async fn a_429_with_a_ratelimit_reset_holds_modrinth_off_but_not_curseforge() {
-    let mock = Mock::start(Duration::ZERO, |call, seen| {
+    let mock = Mock::start(|call, seen| {
         if seen.uri.starts_with("/v2/") && call == 0 {
             Reply {
                 status: 429,
@@ -324,7 +322,7 @@ async fn a_429_with_a_ratelimit_reset_holds_modrinth_off_but_not_curseforge() {
 
 #[tokio::test]
 async fn another_hash_algorithm_goes_to_modrinth_as_it_came() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"x":{}}"#)).await;
+    let mock = Mock::start(|_, _| reply(200, r#"{"x":{}}"#)).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = post_json(
@@ -351,7 +349,7 @@ async fn another_hash_algorithm_goes_to_modrinth_as_it_came() {
 
 #[tokio::test]
 async fn a_slug_with_the_characters_modrinth_allows_passes_and_a_dot_segment_does_not() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"slug":"x"}"#)).await;
+    let mock = Mock::start(|_, _| reply(200, r#"{"slug":"x"}"#)).await;
     let gateway = gateway(&mock);
     let got = get(
         &gateway.router,
@@ -384,7 +382,7 @@ async fn a_slug_with_the_characters_modrinth_allows_passes_and_a_dot_segment_doe
 
 #[tokio::test]
 async fn a_post_to_another_route_goes_to_modrinth_uncached() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+    let mock = Mock::start(|_, _| reply(200, "{}")).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = post_json(
@@ -444,7 +442,7 @@ fn asked_in(seen: &Seen) -> Vec<String> {
 
 #[tokio::test]
 async fn asks_for_a_hundred_hashes_a_call_and_counts_each_call() {
-    let mock = Mock::start(Duration::ZERO, every_hash).await;
+    let mock = Mock::start(every_hash).await;
     let gateway = gateway(&mock);
     let wanted = hashes(250);
 
@@ -472,7 +470,7 @@ async fn asks_for_a_hundred_hashes_a_call_and_counts_each_call() {
 
 #[tokio::test]
 async fn hashes_needing_more_calls_than_a_minute_allows_are_refused_whole() {
-    let mock = Mock::start(Duration::ZERO, every_hash).await;
+    let mock = Mock::start(every_hash).await;
     let gateway = gateway_with(
         &mock,
         GatewayWith {
@@ -493,7 +491,7 @@ async fn hashes_needing_more_calls_than_a_minute_allows_are_refused_whole() {
 
 #[tokio::test]
 async fn a_spent_budget_refuses_a_hash_lookup_and_keeps_nothing() {
-    let mock = Mock::start(Duration::ZERO, every_hash).await;
+    let mock = Mock::start(every_hash).await;
     let gateway = gateway_with(
         &mock,
         GatewayWith {
@@ -558,7 +556,7 @@ async fn version_files_joins_a_lookup_of_the_same_hash_already_running() {
 
 #[tokio::test]
 async fn an_answer_that_is_not_versions_by_hash_is_unreadable_and_not_kept() {
-    let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "[]")).await;
+    let mock = Mock::start(|_, _| reply(200, "[]")).await;
     let gateway = gateway(&mock);
     for _ in 0..2 {
         let got = get(&gateway.router, &format!("/v1/modrinth/version_file/{JEI}")).await;
@@ -570,7 +568,7 @@ async fn an_answer_that_is_not_versions_by_hash_is_unreadable_and_not_kept() {
 
 #[tokio::test]
 async fn no_cache_asks_modrinth_again_for_kept_hashes() {
-    let mock = Mock::start(Duration::ZERO, every_hash).await;
+    let mock = Mock::start(every_hash).await;
     let gateway = gateway(&mock);
     get(&gateway.router, &format!("/v1/modrinth/version_file/{JEI}")).await;
 

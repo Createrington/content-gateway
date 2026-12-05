@@ -192,7 +192,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_stays_fresh_for_the_time_of_its_route() {
-        let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+        let mock = Mock::start(|_, _| reply(200, "{}")).await;
         let gateway = gateway(&mock);
         get(&gateway.router, "/v1/curseforge/mods/1").await;
         get(&gateway.router, "/v1/curseforge/mods/search?gameId=432").await;
@@ -223,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn not_found_is_kept_for_the_shorter_not_found_time() {
-        let mock = Mock::start(Duration::ZERO, |_, _| reply(404, "")).await;
+        let mock = Mock::start(|_, _| reply(404, "")).await;
         let gateway = gateway(&mock);
         assert_eq!(
             get(&gateway.router, "/v1/curseforge/mods/1").await.status,

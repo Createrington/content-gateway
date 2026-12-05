@@ -605,8 +605,6 @@ async fn fetch_chunk<R: PerId>(state: Arc<AppState>, pool: Pool, route: R, chunk
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::{batch::Batch, test_support::*};
 
@@ -624,7 +622,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_joined_a_refused_batch_makes_its_own_call() {
-        let mock = Mock::start(Duration::ZERO, mod_rows).await;
+        let mock = Mock::start(mod_rows).await;
         let gateway = gateway_with(
             &mock,
             GatewayWith {
@@ -650,7 +648,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_too_large_for_a_minute_holds_no_id_another_request_wants() {
-        let mock = Mock::start(Duration::ZERO, mod_rows).await;
+        let mock = Mock::start(mod_rows).await;
         let gateway = gateway_with(
             &mock,
             GatewayWith {
@@ -673,7 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_id_kept_meanwhile_is_neither_asked_for_nor_counted() {
-        let mock = Mock::start(Duration::ZERO, |_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
+        let mock = Mock::start(|_, _| reply(200, r#"{"data":{"id":1}}"#)).await;
         let gateway = gateway(&mock);
         get(&gateway.router, "/v1/curseforge/mods/1").await;
 
@@ -707,7 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_load_that_dies_is_lost_rather_than_blamed_on_the_upstream() {
-        let mock = Mock::start(Duration::ZERO, |_, _| reply(200, "{}")).await;
+        let mock = Mock::start(|_, _| reply(200, "{}")).await;
         let gateway = gateway(&mock);
         let whole = |entry: &Arc<Entry>| Some(entry.clone());
         let how = How::default();
