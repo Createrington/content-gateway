@@ -1,6 +1,6 @@
+export { ContentGatewayError } from "./errors.js";
 export {
   ContentGateway,
-  ContentGatewayError,
   DEFAULT_TIMEOUT_MS,
   RESOLVE_TIMEOUT_MS,
   type BudgetOptions,
