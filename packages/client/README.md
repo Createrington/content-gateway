@@ -1,6 +1,6 @@
 # @createrington/content-gateway-client
 
-The TypeScript client of [content-gateway](https://github.com/matejhozlar/createrington-content-gateway): the gateway's own routes typed from its OpenAPI document, the CurseForge and Modrinth passthroughs with the gateway's refusals handled, and loose zod schemas for the CurseForge and Modrinth answers consumers read.
+The TypeScript client of [content-gateway](https://github.com/Createrington/content-gateway): the gateway's own routes typed from its OpenAPI document, the CurseForge and Modrinth passthroughs with the gateway's refusals handled, and loose zod schemas for the CurseForge and Modrinth answers consumers read.
 
 The package is on npm:
 

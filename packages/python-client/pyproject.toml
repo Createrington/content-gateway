@@ -24,8 +24,8 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/matejhozlar/createrington-content-gateway"
-Changelog = "https://github.com/matejhozlar/createrington-content-gateway/blob/main/packages/python-client/CHANGELOG.md"
+Repository = "https://github.com/Createrington/content-gateway"
+Changelog = "https://github.com/Createrington/content-gateway/blob/main/packages/python-client/CHANGELOG.md"
 
 [build-system]
 requires = ["hatchling>=1.33"]

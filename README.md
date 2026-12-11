@@ -91,7 +91,7 @@ docker run --rm --env-file .env -p 127.0.0.1:5005:5005 content-gateway
 
 The image is a static binary on a distroless base. It sets `CONTENT_GATEWAY_HOST=0.0.0.0`, since inside a container the gateway has to listen there for a published port to reach it, so leave the host unset in `.env` (`.env.example` leaves it commented out). Publish the port on `127.0.0.1` as above. The build keeps downloaded crates and compiled dependencies in BuildKit cache mounts, so a rebuild after an update only compiles what changed.
 
-Every release publishes this image as `ghcr.io/matejhozlar/createrington-content-gateway:<version>` (and `latest` for the newest) for amd64 and arm64, and the static binaries for both, `openapi.json` and a `SHA256SUMS` on the [GitHub release](https://github.com/matejhozlar/createrington-content-gateway/releases), so running a release needs neither the toolchain nor Docker.
+Every release publishes this image as `ghcr.io/createrington/content-gateway:<version>` (and `latest` for the newest) for amd64 and arm64, and the static binaries for both, `openapi.json` and a `SHA256SUMS` on the [GitHub release](https://github.com/Createrington/content-gateway/releases), so running a release needs neither the toolchain nor Docker.
 
 ### As a host process
 
