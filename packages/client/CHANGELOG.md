@@ -1,5 +1,11 @@
 # @createrington/content-gateway-client
 
+## 0.5.1
+
+### Patch Changes
+
+- 63bd732: Point the package's repository links at the gateway's GitHub repository in the Createrington organization.
+
 ## 0.5.0
 
 ### Minor Changes

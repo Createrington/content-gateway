@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.10 (2026-12-11)
+
+- [change] Publish the Docker image as `ghcr.io/createrington/content-gateway`. Action needed: switch a pulled or `compose.yaml` image to the new name to keep getting releases
+- [security] Update serde_json to 1.0.157 for its `RawValue` validation advisory
+- [chore] Ignore two advisories in the tooling's `tar` that only tar 8 fixes, so the pnpm audit passes again
+
 ## v0.1.9 (2026-12-05)
 
 - [change] BREAKING: Show a consumer from `CONTENT_GATEWAY_CONSUMERS` only its own pools in `GET /v1/budget` unless it has `"owner": true`. Action needed: add `"owner": true` to every consumer that reads all pools' budgets
