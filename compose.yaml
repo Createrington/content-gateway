@@ -4,7 +4,7 @@
 # moves to the newest release; compose.build.yaml builds this checkout instead.
 services:
   gateway:
-    image: ghcr.io/matejhozlar/createrington-content-gateway:latest
+    image: ghcr.io/createrington/content-gateway:latest
     env_file: .env
     environment:
       CONTENT_GATEWAY_HOST: 0.0.0.0

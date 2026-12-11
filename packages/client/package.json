@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/matejhozlar/createrington-content-gateway.git",
+    "url": "git+https://github.com/Createrington/content-gateway.git",
     "directory": "packages/client"
   },
   "type": "module",
